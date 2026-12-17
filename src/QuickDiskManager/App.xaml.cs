@@ -9,6 +9,14 @@ namespace QuickDiskManager
         protected override void OnStartup(StartupEventArgs e)
         {
             base.OnStartup(e);
+
+            // Elevated helper mode: apply a list of changes and exit, without any window.
+            if (e.Args.Length == 3 && e.Args[0] == "--apply")
+            {
+                Shutdown(Elevation.RunHelper(e.Args[1], e.Args[2]));
+                return;
+            }
+
             DispatcherUnhandledException += OnUnhandled;
             ThemeManager.Init(this);
             var main = new QuickDiskManager.MainWindow();

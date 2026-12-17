@@ -5,6 +5,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Management;
 using System.Reflection;
 using System.Threading.Tasks;
 using System.Windows;
@@ -38,7 +39,7 @@ namespace QuickDiskManager
             ThemeManager.Changed += DrawMap;
 
             var v = Assembly.GetExecutingAssembly().GetName().Version;
-            Title = $"Quick Disk Manager {v.Major}.{v.Minor}.{v.Build}";
+            Title = $"Quick Disk Manager {v.Major}.{v.Minor}.{v.Build}" + (Elevation.IsAdmin ? "  (administrator)" : "");
 
             OpsList.ItemsSource = _ops;
             _ops.CollectionChanged += (s, e) => UpdatePendingPanel();
@@ -80,6 +81,14 @@ namespace QuickDiskManager
             catch (Exception ex)
             {
                 SetBusy(false, "Could not read disks: " + ex.Message);
+                if (!Elevation.IsAdmin && IsAccessDenied(ex) &&
+                    Dialogs.Confirm(this, "Administrator rights needed",
+                        "Windows only lets administrators read disk details on this PC.\n\nRestart Quick Disk Manager as administrator? " +
+                        "(While it runs as administrator, other apps' hotkeys like Print Screen tools don't work when it has focus.)",
+                        "Restart as administrator"))
+                {
+                    if (Elevation.RestartAsAdmin()) Application.Current.Shutdown();
+                }
                 return;
             }
             SetBusy(false, $"{_real.Count} disks read in {sw.Elapsed.TotalSeconds:0.0} s");
@@ -396,10 +405,18 @@ namespace QuickDiskManager
             // Windows decides how far a partition can shrink (unmovable files); the preview decides how far it can grow.
             SetBusy(true, "Checking how far this partition can shrink...");
             long min;
+            bool minIsEstimate = false;
             try
             {
                 var real = await Task.Run(() => _svc.GetSupportedSize(p.DiskNumber, p.Offset));
                 min = real.Min;
+            }
+            catch (Exception ex) when (!Elevation.IsAdmin)
+            {
+                // Without admin rights Windows may not report the minimum; estimate from used space.
+                _ = ex;
+                min = p.VolumeSize.HasValue && p.FreeBytes.HasValue ? p.VolumeSize.Value - p.FreeBytes.Value + 64 * Fmt.MB : 64 * Fmt.MB;
+                minIsEstimate = true;
             }
             catch (Exception ex)
             {
@@ -414,6 +431,8 @@ namespace QuickDiskManager
             min = Math.Min(min, p.Size);
 
             string note = $"Partition: {Describe(p)}\n\nIt can be resized between {Fmt.Size(min)} and {Fmt.Size(max)}.";
+            if (minIsEstimate)
+                note += "\n\nThe smallest size is an estimate from the used space. Windows checks the exact limit when you apply.";
             if (max - p.Size < DiskInfo.MinGap)
                 note += "\n\nThere's no unallocated space right after it, so it can only shrink. (Deleting the next partition would free space.)";
 
@@ -493,16 +512,9 @@ namespace QuickDiskManager
             else if (p.Kind == SegmentKind.Reserved) extra = "\n\nThis is a Microsoft Reserved partition. Windows normally expects one on GPT disks.";
             else if (p.Kind == SegmentKind.Foreign) extra = "\n\nWindows can't read this partition. It may belong to Linux or another operating system.";
 
-            var r = Dialogs.Form(this, "Delete partition",
-                $"This permanently deletes {Describe(p)} and ALL DATA on it.{extra}",
-                new[] { new Field { Name = "Typed", Label = "Type DELETE to confirm" } },
-                "Queue delete", danger: true);
-            if (r == null) return;
-            if (!string.Equals((string)r["Typed"], "DELETE", StringComparison.Ordinal))
-            {
-                Dialogs.Info(this, "Delete partition", "Not confirmed. Nothing was queued.");
-                return;
-            }
+            if (!Dialogs.Confirm(this, "Delete partition",
+                    $"Delete {Describe(p)}?\n\nThis permanently erases ALL DATA on it once you apply the changes.{extra}",
+                    "Yes", danger: true, cancelText: "No")) return;
             Queue(new DeleteOp(p.DiskNumber, p.Offset, Describe(p)));
         }
 
@@ -527,17 +539,24 @@ namespace QuickDiskManager
                     "Take offline")) return;
 
             SetBusy(true, goOnline ? "Bringing disk online..." : "Taking disk offline...");
-            try
+            var result = await Elevation.RunAsync(new PendingOp[] { new OnlineOp(d.Number, goOnline) }, _svc, null);
+            if (result.Cancelled)
             {
-                await Task.Run(() => _svc.SetOnline(d.Number, goOnline));
+                SetBusy(false, "Administrator permission was declined. Nothing was changed.");
+                return;
             }
-            catch (Exception ex)
+            if (result.Error != null)
             {
                 SetBusy(false, "");
-                Dialogs.Info(this, "Error", ex.Message, danger: true);
+                Dialogs.Info(this, "Error", result.Error, danger: true);
             }
             await ReloadAsync(goOnline ? "Disk is online. Refreshing..." : "Disk is offline. Refreshing...");
         }
+
+        static bool IsAccessDenied(Exception ex) =>
+            ex is UnauthorizedAccessException ||
+            (ex is ManagementException me && me.ErrorCode == ManagementStatus.AccessDenied) ||
+            ex.Message.IndexOf("denied", StringComparison.OrdinalIgnoreCase) >= 0;
 
         static string Describe(Segment p)
         {
@@ -576,28 +595,29 @@ namespace QuickDiskManager
             if (destructive) text += "\n\nSome of them permanently erase data. Make sure you have backups.";
             if (!Dialogs.Confirm(this, "Apply changes", text, $"Apply {ops.Count} change{(ops.Count == 1 ? "" : "s")}", destructive)) return;
 
-            SetBusy(true, "Applying changes...");
-            int done = 0;
-            string error = null;
+            SetBusy(true, Elevation.IsAdmin ? "Applying changes..." : "Waiting for administrator permission...");
             var sw = Stopwatch.StartNew();
-            await Task.Run(() =>
+            var result = await Elevation.RunAsync(ops, _svc, step => Dispatcher.BeginInvoke(new Action(() =>
             {
-                var ctx = new ExecContext();
-                foreach (var op in ops)
-                {
-                    int n = done + 1;
-                    Dispatcher.Invoke(() => SetStatus($"Applying {n} of {ops.Count}: {op.Description}"));
-                    try { op.Execute(_svc, ctx); }
-                    catch (Exception ex) { error = ex.Message; break; }
-                    done++;
-                }
-            });
+                int i = Math.Min(Math.Max(step, 0), ops.Count - 1);
+                SetStatus($"Applying {i + 1} of {ops.Count}: {ops[i].Description}");
+            })));
+            if (result.Cancelled)
+            {
+                SetBusy(false, "Administrator permission was declined. Nothing was changed - your changes are still queued.");
+                return;
+            }
+            int done = result.Done;
+            string error = result.Error;
             _ops.Clear();
             SetBusy(false);
 
             if (error != null)
             {
-                string msg = $"{done} of {ops.Count} changes were applied.\n\nThis one failed:\n{ops[done].Description}\n\n{error}";
+                string failed = done < ops.Count ? ops[done].Description : "(unknown)";
+                string msg = $"{done} of {ops.Count} changes were applied.\n\nThis one failed:\n{failed}\n\n{error}";
+                if (done < ops.Count && ops[done] is CreateOp)
+                    msg += "\n\nThe partition itself may have been created. Check the list after the refresh - you can format it, give it a letter or delete it from there.";
                 if (done + 1 < ops.Count) msg += "\n\nThe changes after it were not applied and have been removed from the queue.";
                 Dialogs.Info(this, "Apply changes", msg, danger: true);
                 await ReloadAsync("Refreshing...");

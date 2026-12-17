@@ -328,25 +328,65 @@ namespace QuickDiskManager.Storage
             return (L(o["SizeMin"]), L(o["SizeMax"]));
         }
 
+        static char? CurrentLetter(ManagementScope scope, int disk, long offset) => Letter(FindPartition(scope, disk, offset)["DriveLetter"]);
+
+        /// <summary>
+        /// Assigns or removes a drive letter. Uses Win32_Volume (what mountvol and Disk Management use),
+        /// retrying while a freshly created volume settles, then falls back to partition access paths.
+        /// </summary>
         public void SetLetter(int disk, long offset, char? newLetter)
         {
             var scope = Connect(StorageNs);
-            var part = FindPartition(scope, disk, offset);
-            var current = Letter(part["DriveLetter"]);
-            if (current == newLetter) return;
-            if (current.HasValue)
+            if (CurrentLetter(scope, disk, offset) == newLetter) return;
+
+            Exception last = null;
+            for (int attempt = 0; attempt < 5; attempt++)
             {
-                Invoke(part, "RemoveAccessPath", $"Removing {current}:", p => p["AccessPath"] = current + ":\\");
-                part = FindPartition(scope, disk, offset);
-            }
-            if (newLetter.HasValue)
-            {
-                Invoke(part, "AddAccessPath", $"Assigning {newLetter}:", p =>
+                try
                 {
-                    p["AccessPath"] = newLetter + ":\\";
-                    p["AssignDriveLetter"] = false;
-                });
+                    string path = S(FindVolume(scope, disk, offset)["Path"]);
+                    var cim = Connect(CimV2Ns);
+                    var vol = Query(cim, "SELECT * FROM Win32_Volume")
+                        .FirstOrDefault(v => string.Equals(S(v["DeviceID"]), path, StringComparison.OrdinalIgnoreCase));
+                    if (vol == null) throw new StorageException("Windows hasn't registered the volume yet.");
+                    vol["DriveLetter"] = newLetter.HasValue ? newLetter + ":" : null;
+                    vol.Put();
+                    for (int i = 0; i < 10; i++)
+                    {
+                        if (CurrentLetter(scope, disk, offset) == newLetter) return;
+                        Thread.Sleep(300);
+                    }
+                }
+                catch (Exception ex) { last = ex; }
+                Thread.Sleep(1000);
             }
+
+            try
+            {
+                var part = FindPartition(scope, disk, offset);
+                var current = Letter(part["DriveLetter"]);
+                if (current.HasValue)
+                {
+                    Invoke(part, "RemoveAccessPath", $"Removing {current}:", p => p["AccessPath"] = current + ":\\");
+                    part = FindPartition(scope, disk, offset);
+                }
+                if (newLetter.HasValue)
+                {
+                    Invoke(part, "AddAccessPath", $"Assigning {newLetter}:", p =>
+                    {
+                        p["AccessPath"] = newLetter + ":\\";
+                        p["AssignDriveLetter"] = false;
+                    });
+                }
+                if (CurrentLetter(scope, disk, offset) == newLetter) return;
+            }
+            catch (Exception ex) { last = ex; }
+
+            string what = newLetter.HasValue ? $"assign {newLetter}:" : "remove the drive letter";
+            string hint = newLetter.HasValue
+                ? " Windows may still be holding this letter for a drive that was removed - try a different letter."
+                : "";
+            throw new StorageException($"Couldn't {what}: {last?.Message ?? "Windows didn't apply the change."}{hint}");
         }
 
         public void SetLabel(int disk, long offset, string label)
@@ -397,6 +437,7 @@ namespace QuickDiskManager.Storage
             {
                 p["Offset"] = (ulong)offset;
                 p["Size"] = (ulong)size;
+                p["AssignDriveLetter"] = false;   // the letter (if any) is set explicitly afterwards
             });
             if (o["CreatedPartition"] is ManagementBaseObject created && created["Offset"] != null)
                 return L(created["Offset"]);

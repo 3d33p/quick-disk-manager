@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
+using System.Text;
 
 namespace QuickDiskManager.Storage
 {
@@ -18,6 +20,17 @@ namespace QuickDiskManager.Storage
         {
             if (requested != actual) _moved[disk + ":" + requested] = actual;
         }
+    }
+
+    /// <summary>Text encoding used to hand queued operations to the elevated helper.</summary>
+    public static class OpCodec
+    {
+        public static string Enc(string s) => Convert.ToBase64String(Encoding.UTF8.GetBytes(s ?? ""));
+        public static string Dec(string s) => string.IsNullOrEmpty(s) ? "" : Encoding.UTF8.GetString(Convert.FromBase64String(s));
+        public static string N(long v) => v.ToString(CultureInfo.InvariantCulture);
+        public static long L(string s) => long.Parse(s, CultureInfo.InvariantCulture);
+        public static string Ch(char? c) => c.HasValue ? c.Value.ToString() : "-";
+        public static char? ToCh(string s) => s == "-" || string.IsNullOrEmpty(s) ? (char?)null : s[0];
     }
 
     /// <summary>
@@ -62,6 +75,29 @@ namespace QuickDiskManager.Storage
         }
 
         protected long Real(ExecContext ctx) => ctx.Resolve(DiskNumber, Offset);
+
+        /// <summary>One line of text that <see cref="Decode"/> turns back into the same operation.</summary>
+        public abstract string Encode();
+
+        protected string Head(string code) => $"{code}|{DiskNumber}|{OpCodec.N(Offset)}|{OpCodec.Enc(Target)}";
+
+        public static PendingOp Decode(string line)
+        {
+            var f = line.Trim().Split('|');
+            int d = int.Parse(f[1], CultureInfo.InvariantCulture);
+            switch (f[0])
+            {
+                case "L": return new LetterOp(d, OpCodec.L(f[2]), OpCodec.Dec(f[3]), OpCodec.ToCh(f[4]));
+                case "N": return new LabelOp(d, OpCodec.L(f[2]), OpCodec.Dec(f[3]), OpCodec.Dec(f[4]));
+                case "F": return new FormatOp(d, OpCodec.L(f[2]), OpCodec.Dec(f[3]), f[4], OpCodec.Dec(f[5]), f[6] == "1");
+                case "R": return new ResizeOp(d, OpCodec.L(f[2]), OpCodec.Dec(f[3]), OpCodec.L(f[4]), OpCodec.L(f[5]));
+                case "C": return new CreateOp(d, OpCodec.L(f[2]), OpCodec.L(f[4]), OpCodec.ToCh(f[5]), f[6] == "-" ? null : f[6], OpCodec.Dec(f[7]));
+                case "D": return new DeleteOp(d, OpCodec.L(f[2]), OpCodec.Dec(f[3]));
+                case "I": return new InitializeOp(d, f[4]);
+                case "O": return new OnlineOp(d, f[4] == "1");
+                default: throw new FormatException("Unknown operation: " + f[0]);
+            }
+        }
     }
 
     public sealed class LetterOp : PendingOp
@@ -81,6 +117,7 @@ namespace QuickDiskManager.Storage
         }
 
         public override void Execute(StorageService svc, ExecContext ctx) => svc.SetLetter(DiskNumber, Real(ctx), NewLetter);
+        public override string Encode() => $"{Head("L")}|{OpCodec.Ch(NewLetter)}";
     }
 
     public sealed class LabelOp : PendingOp
@@ -98,6 +135,7 @@ namespace QuickDiskManager.Storage
         }
 
         public override void Execute(StorageService svc, ExecContext ctx) => svc.SetLabel(DiskNumber, Real(ctx), Label);
+        public override string Encode() => $"{Head("N")}|{OpCodec.Enc(Label)}";
     }
 
     public sealed class FormatOp : PendingOp
@@ -126,6 +164,7 @@ namespace QuickDiskManager.Storage
         }
 
         public override void Execute(StorageService svc, ExecContext ctx) => svc.Format(DiskNumber, Real(ctx), FileSystem, Label, Quick);
+        public override string Encode() => $"{Head("F")}|{FileSystem}|{OpCodec.Enc(Label)}|{(Quick ? "1" : "0")}";
     }
 
     public sealed class ResizeOp : PendingOp
@@ -158,6 +197,7 @@ namespace QuickDiskManager.Storage
         }
 
         public override void Execute(StorageService svc, ExecContext ctx) => svc.Resize(DiskNumber, Real(ctx), NewSize);
+        public override string Encode() => $"{Head("R")}|{OpCodec.N(OldSize)}|{OpCodec.N(NewSize)}";
     }
 
     public sealed class CreateOp : PendingOp
@@ -209,9 +249,13 @@ namespace QuickDiskManager.Storage
         {
             long actual = svc.CreatePartition(DiskNumber, Offset, Size);
             ctx.Moved(DiskNumber, Offset, actual);
-            if (Letter.HasValue) svc.SetLetter(DiskNumber, actual, Letter);
+            // Format first: it waits for Windows to bring the new volume up, which the letter needs.
             if (FileSystem != null) svc.Format(DiskNumber, actual, FileSystem, Label, true);
+            if (Letter.HasValue) svc.SetLetter(DiskNumber, actual, Letter);
         }
+
+        public override string Encode() =>
+            $"{Head("C")}|{OpCodec.N(Size)}|{OpCodec.Ch(Letter)}|{FileSystem ?? "-"}|{OpCodec.Enc(Label)}";
     }
 
     public sealed class DeleteOp : PendingOp
@@ -229,6 +273,7 @@ namespace QuickDiskManager.Storage
         }
 
         public override void Execute(StorageService svc, ExecContext ctx) => svc.Delete(DiskNumber, Real(ctx));
+        public override string Encode() => Head("D");
     }
 
     public sealed class InitializeOp : PendingOp
@@ -247,5 +292,18 @@ namespace QuickDiskManager.Storage
         }
 
         public override void Execute(StorageService svc, ExecContext ctx) => svc.Initialize(DiskNumber, Style);
+        public override string Encode() => $"{Head("I")}|{Style}";
+    }
+
+    /// <summary>Online/offline. Not queued: it runs straight away, but through the same elevated path.</summary>
+    public sealed class OnlineOp : PendingOp
+    {
+        public bool Online { get; }
+        public OnlineOp(int disk, bool online) : base(disk, 0, $"disk {disk}") { Online = online; }
+
+        public override string Description => Online ? $"Bring disk {DiskNumber} online" : $"Take disk {DiskNumber} offline";
+        public override void Apply(DiskInfo disk) => disk.IsOffline = !Online;
+        public override void Execute(StorageService svc, ExecContext ctx) => svc.SetOnline(DiskNumber, Online);
+        public override string Encode() => $"{Head("O")}|{(Online ? "1" : "0")}";
     }
 }

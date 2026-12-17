@@ -144,8 +144,8 @@ namespace QuickDiskManager.UI
             return getters.ToDictionary(kv => kv.Key, kv => kv.Value());
         }
 
-        public static bool Confirm(Window owner, string title, string text, string okText = "OK", bool danger = false)
-            => Form(owner, title, text, null, okText, danger) != null;
+        public static bool Confirm(Window owner, string title, string text, string okText = "OK", bool danger = false, string cancelText = "Cancel")
+            => Form(owner, title, text, null, okText, danger, cancelText) != null;
 
         public static void Info(Window owner, string title, string text, bool danger = false)
             => Form(owner, title, text, null, "OK", danger, cancelText: null);
