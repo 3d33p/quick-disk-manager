@@ -1,0 +1,31 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <SolidColorBrush x:Key="WindowBg" Color="#F5F6F8"/>
+  <SolidColorBrush x:Key="PanelBg" Color="#FFFFFF"/>
+  <SolidColorBrush x:Key="PanelAltBg" Color="#FAFAFB"/>
+  <SolidColorBrush x:Key="HeaderBg" Color="#F3F4F6"/>
+  <SolidColorBrush x:Key="BorderBrush" Color="#E2E4E9"/>
+  <SolidColorBrush x:Key="InputBg" Color="#FFFFFF"/>
+  <SolidColorBrush x:Key="Text" Color="#111827"/>
+  <SolidColorBrush x:Key="SubText" Color="#6B7280"/>
+  <SolidColorBrush x:Key="Accent" Color="#4F46E5"/>
+  <SolidColorBrush x:Key="AccentHover" Color="#4338CA"/>
+  <SolidColorBrush x:Key="AccentText" Color="#FFFFFF"/>
+  <SolidColorBrush x:Key="Hover" Color="#EEF2FF"/>
+  <SolidColorBrush x:Key="Selected" Color="#DBEAFE"/>
+  <SolidColorBrush x:Key="Danger" Color="#B91C1C"/>
+  <SolidColorBrush x:Key="Warning" Color="#B45309"/>
+  <SolidColorBrush x:Key="ScrollThumb" Color="#C4C8CF"/>
+
+  <SolidColorBrush x:Key="SegData" Color="#2563EB"/>
+  <SolidColorBrush x:Key="SegSystem" Color="#64748B"/>
+  <SolidColorBrush x:Key="SegRecovery" Color="#475569"/>
+  <SolidColorBrush x:Key="SegReserved" Color="#94A3B8"/>
+  <SolidColorBrush x:Key="SegForeign" Color="#C2410C"/>
+  <SolidColorBrush x:Key="SegFree" Color="#FFFFFF"/>
+  <SolidColorBrush x:Key="SegFreeBorder" Color="#9CA3AF"/>
+  <SolidColorBrush x:Key="SegFreeText" Color="#4B5563"/>
+  <SolidColorBrush x:Key="SegText" Color="#FFFFFF"/>
+  <SolidColorBrush x:Key="SelectionRing" Color="#F59E0B"/>
+  <SolidColorBrush x:Key="Pending" Color="#F59E0B"/>
+</ResourceDictionary>

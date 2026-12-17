@@ -1,0 +1,628 @@
+using System;
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Documents;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Shapes;
+using QuickDiskManager.Storage;
+using QuickDiskManager.UI;
+
+namespace QuickDiskManager
+{
+    public partial class MainWindow : Window
+    {
+        readonly StorageService _svc = new StorageService();
+        readonly ObservableCollection<PendingOp> _ops = new ObservableCollection<PendingOp>();
+        List<DiskInfo> _real = new List<DiskInfo>();
+        List<DiskInfo> _preview = new List<DiskInfo>();
+        bool _busy;
+        bool _rebinding;
+
+        static readonly string[] FileSystems = { "NTFS", "exFAT", "FAT32", "ReFS" };
+        const string NoFormat = "(don't format)";
+        const string NoLetter = "(none)";
+
+        public MainWindow()
+        {
+            InitializeComponent();
+            ThemeManager.Attach(this);
+            ThemeManager.Changed += DrawMap;
+
+            var v = Assembly.GetExecutingAssembly().GetName().Version;
+            Title = $"Quick Disk Manager {v.Major}.{v.Minor}.{v.Build}";
+
+            OpsList.ItemsSource = _ops;
+            _ops.CollectionChanged += (s, e) => UpdatePendingPanel();
+            UpdatePendingPanel();
+
+            Loaded += async (s, e) => await ReloadAsync("Reading disks...");
+            PreviewKeyDown += async (s, e) =>
+            {
+                if (e.Key == Key.F5 && !_busy) { e.Handled = true; await ReloadAsync("Reading disks..."); }
+            };
+        }
+
+        DiskInfo SelDisk => DiskGrid.SelectedItem as DiskInfo;
+        Segment SelSeg => PartGrid.SelectedItem as Segment;
+
+        // ------------------------------------------------------------------ status / busy
+
+        void SetStatus(string text) => StatusText.Text = text;
+
+        void SetBusy(bool busy, string text = null)
+        {
+            _busy = busy;
+            Busy.Visibility = busy ? Visibility.Visible : Visibility.Hidden;
+            if (text != null) SetStatus(text);
+            UpdateButtons();
+            UpdatePendingPanel();
+        }
+
+        // ------------------------------------------------------------------ loading
+
+        async Task ReloadAsync(string message)
+        {
+            SetBusy(true, message);
+            var sw = Stopwatch.StartNew();
+            try
+            {
+                _real = await Task.Run(() => _svc.ReadAll());
+            }
+            catch (Exception ex)
+            {
+                SetBusy(false, "Could not read disks: " + ex.Message);
+                return;
+            }
+            SetBusy(false, $"{_real.Count} disks read in {sw.Elapsed.TotalSeconds:0.0} s");
+            RebuildPreview();
+        }
+
+        /// <summary>Real layout + queued operations = what the user sees.</summary>
+        void RebuildPreview(int? selectDisk = null, long? selectOffset = null)
+        {
+            int? keepDisk = selectDisk ?? SelDisk?.Number;
+            long? keepOffset = selectOffset ?? SelSeg?.Offset;
+
+            var preview = _real.Select(d => d.Clone()).ToList();
+            var dropped = new List<PendingOp>();
+            foreach (var op in _ops.ToList())
+            {
+                var disk = preview.FirstOrDefault(d => d.Number == op.DiskNumber);
+                try
+                {
+                    if (disk == null) throw new InvalidOperationException("disk not found");
+                    op.Apply(disk);
+                    disk.HasPending = true;
+                }
+                catch
+                {
+                    dropped.Add(op);
+                }
+            }
+            if (dropped.Count > 0)
+            {
+                foreach (var op in dropped) _ops.Remove(op);
+                Dialogs.Info(this, "Some changes were removed",
+                    "These queued changes no longer fit the current disk layout and were removed:\n\n" +
+                    string.Join("\n", dropped.Select(o => "• " + o.Description)));
+            }
+            _preview = preview;
+
+            _rebinding = true;
+            DiskGrid.ItemsSource = _preview;
+            var sel = _preview.FirstOrDefault(d => d.Number == keepDisk)
+                      ?? _preview.FirstOrDefault(d => d.IsBoot)
+                      ?? _preview.FirstOrDefault();
+            DiskGrid.SelectedItem = sel;
+            _rebinding = false;
+            ShowDisk(keepOffset);
+        }
+
+        void ShowDisk(long? selectOffset = null)
+        {
+            var disk = SelDisk;
+            _rebinding = true;
+            PartGrid.ItemsSource = disk?.Segments;
+            if (disk != null && disk.Segments.Count > 0)
+            {
+                PartGrid.SelectedItem = disk.Segments.FirstOrDefault(s => s.Offset == selectOffset)
+                                        ?? disk.Segments.FirstOrDefault(s => s.Letter.HasValue)
+                                        ?? disk.Segments[0];
+            }
+            _rebinding = false;
+            MapTitle.Text = disk?.Title ?? "Select a disk";
+            DrawMap();
+            UpdateButtons();
+        }
+
+        void DiskGrid_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (!_rebinding) ShowDisk();
+        }
+
+        void PartGrid_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_rebinding) return;
+            DrawMap();
+            UpdateButtons();
+        }
+
+        void PartGrid_MouseDoubleClick(object sender, MouseButtonEventArgs e) => Open_Click(sender, e);
+
+        // ------------------------------------------------------------------ disk map
+
+        Brush Res(string key) => (Brush)FindResource(key);
+
+        Brush SegBrush(Segment s)
+        {
+            switch (s.Kind)
+            {
+                case SegmentKind.Data: return Res("SegData");
+                case SegmentKind.System: return Res("SegSystem");
+                case SegmentKind.Recovery: return Res("SegRecovery");
+                case SegmentKind.Reserved: return Res("SegReserved");
+                case SegmentKind.Foreign: return Res("SegForeign");
+                default: return Res("SegFree");
+            }
+        }
+
+        void DrawMap()
+        {
+            MapGrid.Children.Clear();
+            MapGrid.ColumnDefinitions.Clear();
+            var disk = SelDisk;
+            if (disk == null || disk.Segments.Count == 0) return;
+
+            double total = disk.Segments.Sum(s => (double)s.Size);
+            var selected = SelSeg;
+            int col = 0;
+            foreach (var seg in disk.Segments)
+            {
+                MapGrid.ColumnDefinitions.Add(new ColumnDefinition
+                {
+                    Width = new GridLength(Math.Max(seg.Size / total, 0.07), GridUnitType.Star)
+                });
+
+                bool isSel = ReferenceEquals(seg, selected);
+                var cell = new Grid { Margin = new Thickness(0, 0, 4, 0), Cursor = Cursors.Hand, Tag = seg };
+                var border = new Border
+                {
+                    CornerRadius = new CornerRadius(6),
+                    Background = SegBrush(seg),
+                    BorderThickness = new Thickness(seg.IsFree ? 1 : 0),
+                    BorderBrush = seg.IsFree ? Res("SegFreeBorder") : Brushes.Transparent,
+                };
+                cell.Children.Add(border);
+
+                var inner = new Grid();
+                inner.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+                inner.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+                var tb = new TextBlock
+                {
+                    Margin = new Thickness(9, 7, 6, 2),
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    Foreground = seg.IsFree ? Res("SegFreeText") : Res("SegText"),
+                };
+                tb.Inlines.Add(new Run(seg.DisplayName) { FontWeight = FontWeights.SemiBold });
+                tb.Inlines.Add(new LineBreak());
+                tb.Inlines.Add(new Run(seg.SizeText + (seg.HasFileSystem ? "  " + seg.FileSystem : "")));
+                if (!string.IsNullOrEmpty(seg.PendingNote))
+                {
+                    tb.Inlines.Add(new LineBreak());
+                    tb.Inlines.Add(new Run("• " + seg.PendingNote) { FontSize = 11 });
+                }
+                inner.Children.Add(tb);
+
+                if (!seg.IsFree && seg.UsedFraction > 0)
+                {
+                    var bar = new Grid { Height = 5, Margin = new Thickness(9, 0, 9, 7) };
+                    bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(seg.UsedFraction + 0.0001, GridUnitType.Star) });
+                    bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1 - seg.UsedFraction + 0.0001, GridUnitType.Star) });
+                    var used = new Rectangle { Fill = seg.UsedFraction > 0.9 ? Brushes.OrangeRed : Brushes.White, RadiusX = 2, RadiusY = 2 };
+                    var rest = new Rectangle { Fill = Brushes.White, Opacity = 0.3, RadiusX = 2, RadiusY = 2 };
+                    Grid.SetColumn(rest, 1);
+                    bar.Children.Add(used);
+                    bar.Children.Add(rest);
+                    Grid.SetRow(bar, 1);
+                    inner.Children.Add(bar);
+                }
+                cell.Children.Add(inner);
+
+                if (!string.IsNullOrEmpty(seg.PendingNote))
+                {
+                    cell.Children.Add(new Rectangle
+                    {
+                        Stroke = Res("Pending"), StrokeThickness = 2, StrokeDashArray = new DoubleCollection { 3, 2 },
+                        RadiusX = 6, RadiusY = 6, IsHitTestVisible = false,
+                    });
+                }
+                if (isSel)
+                {
+                    cell.Children.Add(new Border
+                    {
+                        CornerRadius = new CornerRadius(6), BorderThickness = new Thickness(3),
+                        BorderBrush = Res("SelectionRing"), IsHitTestVisible = false,
+                    });
+                }
+
+                var tip = $"{seg.DisplayName}\n{seg.TypeName}{(seg.HasFileSystem ? ", " + seg.FileSystem : "")}\n{seg.SizeText}";
+                if (seg.FreeText.Length > 0) tip += "\nFree: " + seg.FreeText;
+                if (seg.PendingNote.Length > 0) tip += "\nPending: " + seg.PendingNote;
+                cell.ToolTip = tip;
+                cell.MouseLeftButtonUp += (s, e) => PartGrid.SelectedItem = ((FrameworkElement)s).Tag;
+
+                Grid.SetColumn(cell, col++);
+                MapGrid.Children.Add(cell);
+            }
+        }
+
+        // ------------------------------------------------------------------ buttons
+
+        void UpdateButtons()
+        {
+            var d = SelDisk;
+            var p = SelSeg;
+            bool ok = !_busy && d != null;
+            bool editable = ok && !d.IsLocked;
+            bool part = editable && p != null && !p.IsFree;
+            bool data = part && p.Kind == SegmentKind.Data;
+
+            BtnRefresh.IsEnabled = !_busy;
+            BtnOpen.IsEnabled = ok && p != null && p.Letter.HasValue && !p.IsPendingNew && p.HasFileSystem && string.IsNullOrEmpty(p.PendingNote);
+            BtnLetter.IsEnabled = data;
+            BtnNoLetter.IsEnabled = data && p.Letter.HasValue && !p.IsProtected;
+            BtnLabel.IsEnabled = data && p.HasFileSystem;
+            BtnResize.IsEnabled = data && !p.IsPendingNew;
+            BtnFormat.IsEnabled = data && !p.IsProtected;
+            BtnNew.IsEnabled = editable && p != null && p.IsFree && d.Style != "RAW";
+            BtnDelete.IsEnabled = part && !p.IsProtected;
+            BtnInit.IsEnabled = ok && d.Style == "RAW" && !d.HasPending && !d.IsOffline;
+            BtnOnline.IsEnabled = ok && !d.IsBoot && !d.IsSystem && !d.HasPending;
+            BtnOnline.Content = d != null && d.IsOffline ? "Bring online" : "Take offline";
+        }
+
+        void UpdatePendingPanel()
+        {
+            bool any = _ops.Count > 0;
+            PendingEmpty.Visibility = any ? Visibility.Collapsed : Visibility.Visible;
+            PendingTitle.Text = any ? $"Pending changes ({_ops.Count})" : "Pending changes";
+            BtnApply.IsEnabled = any && !_busy;
+            BtnUndo.IsEnabled = any && !_busy;
+            BtnDiscard.IsEnabled = any && !_busy;
+        }
+
+        /// <summary>Queues an operation after checking it fits the current preview.</summary>
+        void Queue(PendingOp op, long? selectOffset = null)
+        {
+            var disk = _preview.First(d => d.Number == op.DiskNumber).Clone();
+            try { op.Apply(disk); }
+            catch (Exception ex)
+            {
+                Dialogs.Info(this, "Can't do that", ex.Message, danger: true);
+                return;
+            }
+            _ops.Add(op);
+            RebuildPreview(op.DiskNumber, selectOffset ?? op.Offset);
+            SetStatus($"Queued: {op.Description}. Click Apply to make the change.");
+        }
+
+        IEnumerable<string> FreeLetters(char? include = null)
+        {
+            var realLetters = new HashSet<char>(_real.SelectMany(d => d.Segments).Where(s => s.Letter.HasValue).Select(s => s.Letter.Value));
+            var used = new HashSet<char>();
+            foreach (var drive in DriveInfo.GetDrives())
+            {
+                char c = char.ToUpperInvariant(drive.Name[0]);
+                if (!realLetters.Contains(c)) used.Add(c);   // network drives, subst, card readers...
+            }
+            foreach (var s in _preview.SelectMany(d => d.Segments))
+                if (s.Letter.HasValue) used.Add(s.Letter.Value);
+            for (char c = 'C'; c <= 'Z'; c++)
+                if (!used.Contains(c) || c == include) yield return c.ToString();
+        }
+
+        void Refresh_Click(object sender, RoutedEventArgs e) => _ = ReloadAsync("Reading disks...");
+
+        void Open_Click(object sender, RoutedEventArgs e)
+        {
+            var p = SelSeg;
+            if (p == null || !p.Letter.HasValue || p.IsPendingNew || !string.IsNullOrEmpty(p.PendingNote)) return;
+            try { Process.Start("explorer.exe", p.Letter + ":\\"); } catch { }
+        }
+
+        void Letter_Click(object sender, RoutedEventArgs e)
+        {
+            var p = SelSeg;
+            var letters = FreeLetters().ToList();
+            if (letters.Count == 0) { Dialogs.Info(this, "Change letter", "There are no free drive letters."); return; }
+            var r = Dialogs.Form(this, "Change drive letter", $"Partition: {p.DisplayName} ({p.SizeText}, disk {p.DiskNumber})", new[]
+            {
+                new Field { Name = "L", Label = "New letter", Kind = FieldKind.Combo, Items = letters },
+            }, "Queue");
+            if (r == null) return;
+            Queue(new LetterOp(p.DiskNumber, p.Offset, Describe(p), ((string)r["L"])[0]));
+        }
+
+        void NoLetter_Click(object sender, RoutedEventArgs e)
+        {
+            var p = SelSeg;
+            if (!Dialogs.Confirm(this, "Remove drive letter",
+                $"Remove {p.LetterText} from {p.DisplayName}?\n\nPrograms that use this letter won't find the drive any more. No data is deleted.",
+                "Queue")) return;
+            Queue(new LetterOp(p.DiskNumber, p.Offset, Describe(p), null));
+        }
+
+        void Label_Click(object sender, RoutedEventArgs e)
+        {
+            var p = SelSeg;
+            var r = Dialogs.Form(this, "Rename volume", $"Partition: {Describe(p)}", new[]
+            {
+                new Field { Name = "Label", Label = "Label", Default = p.Label, Hint = "NTFS allows up to 32 characters, FAT32 and exFAT 11." },
+            }, "Queue");
+            if (r == null) return;
+            Queue(new LabelOp(p.DiskNumber, p.Offset, Describe(p), (string)r["Label"]));
+        }
+
+        void Format_Click(object sender, RoutedEventArgs e)
+        {
+            var p = SelSeg;
+            string def = FileSystems.Contains(p.FileSystem) ? p.FileSystem : "NTFS";
+            var r = Dialogs.Form(this, "Format", $"Formatting ERASES EVERYTHING on {Describe(p)}.", new[]
+            {
+                new Field { Name = "FS", Label = "File system", Kind = FieldKind.Combo, Items = FileSystems, Default = def,
+                            Hint = "Windows can only format FAT32 up to 32 GB. ReFS may not be available on Windows Home." },
+                new Field { Name = "Label", Label = "Label", Default = p.Label },
+                new Field { Name = "Quick", Label = "Quick format", Kind = FieldKind.Check, Default = true },
+            }, "Queue format", danger: true);
+            if (r == null) return;
+            Queue(new FormatOp(p.DiskNumber, p.Offset, Describe(p), (string)r["FS"], (string)r["Label"], (bool)r["Quick"]));
+        }
+
+        async void Resize_Click(object sender, RoutedEventArgs e)
+        {
+            var p = SelSeg;
+            var disk = SelDisk;
+
+            // Windows decides how far a partition can shrink (unmovable files); the preview decides how far it can grow.
+            SetBusy(true, "Checking how far this partition can shrink...");
+            long min;
+            try
+            {
+                var real = await Task.Run(() => _svc.GetSupportedSize(p.DiskNumber, p.Offset));
+                min = real.Min;
+            }
+            catch (Exception ex)
+            {
+                SetBusy(false, "");
+                Dialogs.Info(this, "Shrink / Extend", "Windows can't resize this partition:\n\n" + ex.Message, danger: true);
+                return;
+            }
+            SetBusy(false, "Ready");
+
+            var next = disk.Segments.SkipWhile(s => !ReferenceEquals(s, p)).Skip(1).FirstOrDefault();
+            long max = p.Size + (next != null && next.IsFree ? next.Size : 0);
+            min = Math.Min(min, p.Size);
+
+            string note = $"Partition: {Describe(p)}\n\nIt can be resized between {Fmt.Size(min)} and {Fmt.Size(max)}.";
+            if (max - p.Size < DiskInfo.MinGap)
+                note += "\n\nThere's no unallocated space right after it, so it can only shrink. (Deleting the next partition would free space.)";
+
+            var r = Dialogs.Form(this, "Shrink / Extend", note, new[]
+            {
+                new Field { Name = "Size", Label = "New size", Kind = FieldKind.Size, Default = Dialogs.GbText(p.Size),
+                            Hint = $"Smallest: {Dialogs.GbText(min)} GB   Largest: {Dialogs.GbText(max)} GB" },
+            }, "Queue");
+            if (r == null) return;
+            var size = r["Size"] as long?;
+            if (size == null) { Dialogs.Info(this, "Shrink / Extend", "Enter a valid size."); return; }
+            long newSize = size.Value;
+            if (Math.Abs(max - newSize) < DiskInfo.MinGap) newSize = max;
+            if (Math.Abs(p.Size - newSize) < Fmt.MB) return;
+            newSize = newSize == max ? newSize : newSize / Fmt.MB * Fmt.MB;
+            if (newSize < min || newSize > max)
+            {
+                Dialogs.Info(this, "Shrink / Extend", $"The size must be between {Fmt.Size(min)} and {Fmt.Size(max)}.");
+                return;
+            }
+            Queue(new ResizeOp(p.DiskNumber, p.Offset, Describe(p), p.Size, newSize));
+        }
+
+        void New_Click(object sender, RoutedEventArgs e)
+        {
+            var p = SelSeg;
+            var letters = new List<string> { NoLetter };
+            letters.AddRange(FreeLetters());
+            var fsList = FileSystems.Concat(new[] { NoFormat }).ToList();
+
+            var r = Dialogs.Form(this, "New partition", $"Unallocated space: {p.SizeText} on disk {p.DiskNumber}.", new[]
+            {
+                new Field { Name = "Size", Label = "Size", Kind = FieldKind.Size, Default = Dialogs.GbText(p.Size), Hint = "Leave as is to use all of the space." },
+                new Field { Name = "Letter", Label = "Drive letter", Kind = FieldKind.Combo, Items = letters, Default = letters.Count > 1 ? letters[1] : NoLetter },
+                new Field { Name = "FS", Label = "File system", Kind = FieldKind.Combo, Items = fsList, Default = "NTFS" },
+                new Field { Name = "Label", Label = "Label", Default = "New Volume" },
+            }, "Queue");
+            if (r == null) return;
+            var size = r["Size"] as long?;
+            if (size == null) { Dialogs.Info(this, "New partition", "Enter a valid size."); return; }
+
+            long offset = (p.Offset + Fmt.MB - 1) / Fmt.MB * Fmt.MB;       // align to 1 MB
+            long avail = p.End - offset;
+            long want = avail - size.Value < DiskInfo.MinGap ? avail : size.Value;
+            long len = Math.Min(want, avail) / Fmt.MB * Fmt.MB;
+            if (len < 8 * Fmt.MB) { Dialogs.Info(this, "New partition", "That size is too small."); return; }
+
+            string letter = (string)r["Letter"];
+            string fs = (string)r["FS"];
+            Queue(new CreateOp(p.DiskNumber, offset, len,
+                letter == NoLetter ? (char?)null : letter[0],
+                fs == NoFormat ? null : fs,
+                (string)r["Label"]));
+        }
+
+        void Delete_Click(object sender, RoutedEventArgs e)
+        {
+            var p = SelSeg;
+
+            if (p.IsPendingNew)
+            {
+                // Not on disk yet: just drop the create and anything queued on it.
+                var create = _ops.OfType<CreateOp>().LastOrDefault(o => o.DiskNumber == p.DiskNumber && o.Offset == p.Offset);
+                if (create != null)
+                {
+                    int idx = _ops.IndexOf(create);
+                    foreach (var op in _ops.Skip(idx).Where(o => o.DiskNumber == p.DiskNumber && o.Offset == p.Offset).ToList())
+                        _ops.Remove(op);
+                    RebuildPreview(p.DiskNumber, p.Offset);
+                    SetStatus("Removed the queued new partition.");
+                    return;
+                }
+            }
+
+            string extra = "";
+            if (p.Kind == SegmentKind.Recovery) extra = "\n\nThis is a recovery partition. Windows recovery tools that live on it will stop working.";
+            else if (p.Kind == SegmentKind.Reserved) extra = "\n\nThis is a Microsoft Reserved partition. Windows normally expects one on GPT disks.";
+            else if (p.Kind == SegmentKind.Foreign) extra = "\n\nWindows can't read this partition. It may belong to Linux or another operating system.";
+
+            var r = Dialogs.Form(this, "Delete partition",
+                $"This permanently deletes {Describe(p)} and ALL DATA on it.{extra}",
+                new[] { new Field { Name = "Typed", Label = "Type DELETE to confirm" } },
+                "Queue delete", danger: true);
+            if (r == null) return;
+            if (!string.Equals((string)r["Typed"], "DELETE", StringComparison.Ordinal))
+            {
+                Dialogs.Info(this, "Delete partition", "Not confirmed. Nothing was queued.");
+                return;
+            }
+            Queue(new DeleteOp(p.DiskNumber, p.Offset, Describe(p)));
+        }
+
+        void Init_Click(object sender, RoutedEventArgs e)
+        {
+            var d = SelDisk;
+            var r = Dialogs.Form(this, "Initialize disk", $"Disk {d.Number}: {d.Model} ({d.SizeText}) is not initialized.", new[]
+            {
+                new Field { Name = "Style", Label = "Partition style", Kind = FieldKind.Combo, Items = new[] { "GPT", "MBR" },
+                            Hint = "GPT is right for almost every modern PC. MBR only for very old systems or disks under 2 TB that must boot in legacy BIOS mode." },
+            }, "Queue");
+            if (r == null) return;
+            Queue(new InitializeOp(d.Number, (string)r["Style"]));
+        }
+
+        async void Online_Click(object sender, RoutedEventArgs e)
+        {
+            var d = SelDisk;
+            bool goOnline = d.IsOffline;
+            if (!goOnline && !Dialogs.Confirm(this, "Take disk offline",
+                    $"Take disk {d.Number} ({d.Model}) offline now?\n\nIts drives disappear until you bring it back online. No data is deleted. This happens immediately - it isn't queued.",
+                    "Take offline")) return;
+
+            SetBusy(true, goOnline ? "Bringing disk online..." : "Taking disk offline...");
+            try
+            {
+                await Task.Run(() => _svc.SetOnline(d.Number, goOnline));
+            }
+            catch (Exception ex)
+            {
+                SetBusy(false, "");
+                Dialogs.Info(this, "Error", ex.Message, danger: true);
+            }
+            await ReloadAsync(goOnline ? "Disk is online. Refreshing..." : "Disk is offline. Refreshing...");
+        }
+
+        static string Describe(Segment p)
+        {
+            string name = string.Join(" ", new[] { p.LetterText, p.Label }.Where(s => !string.IsNullOrEmpty(s)));
+            if (string.IsNullOrEmpty(name)) name = p.TypeName;
+            return $"{name} ({p.SizeText}, disk {p.DiskNumber})";
+        }
+
+        // ------------------------------------------------------------------ queue
+
+        void Undo_Click(object sender, RoutedEventArgs e)
+        {
+            if (_ops.Count == 0) return;
+            var op = _ops[_ops.Count - 1];
+            _ops.RemoveAt(_ops.Count - 1);
+            RebuildPreview(op.DiskNumber);
+            SetStatus("Undone: " + op.Description);
+        }
+
+        void Discard_Click(object sender, RoutedEventArgs e)
+        {
+            if (_ops.Count == 0) return;
+            if (!Dialogs.Confirm(this, "Discard changes", $"Discard all {_ops.Count} pending changes?", "Discard")) return;
+            _ops.Clear();
+            RebuildPreview();
+            SetStatus("All pending changes discarded.");
+        }
+
+        async void Apply_Click(object sender, RoutedEventArgs e)
+        {
+            if (_ops.Count == 0 || _busy) return;
+            var ops = _ops.ToList();
+            bool destructive = ops.Any(o => o.Destructive);
+            string list = string.Join("\n", ops.Select((o, i) => $"{i + 1}. {o.Description}"));
+            string text = $"These changes will be made now, in this order:\n\n{list}";
+            if (destructive) text += "\n\nSome of them permanently erase data. Make sure you have backups.";
+            if (!Dialogs.Confirm(this, "Apply changes", text, $"Apply {ops.Count} change{(ops.Count == 1 ? "" : "s")}", destructive)) return;
+
+            SetBusy(true, "Applying changes...");
+            int done = 0;
+            string error = null;
+            var sw = Stopwatch.StartNew();
+            await Task.Run(() =>
+            {
+                var ctx = new ExecContext();
+                foreach (var op in ops)
+                {
+                    int n = done + 1;
+                    Dispatcher.Invoke(() => SetStatus($"Applying {n} of {ops.Count}: {op.Description}"));
+                    try { op.Execute(_svc, ctx); }
+                    catch (Exception ex) { error = ex.Message; break; }
+                    done++;
+                }
+            });
+            _ops.Clear();
+            SetBusy(false);
+
+            if (error != null)
+            {
+                string msg = $"{done} of {ops.Count} changes were applied.\n\nThis one failed:\n{ops[done].Description}\n\n{error}";
+                if (done + 1 < ops.Count) msg += "\n\nThe changes after it were not applied and have been removed from the queue.";
+                Dialogs.Info(this, "Apply changes", msg, danger: true);
+                await ReloadAsync("Refreshing...");
+            }
+            else
+            {
+                await ReloadAsync($"All {ops.Count} changes applied in {sw.Elapsed.TotalSeconds:0.0} s. Refreshing...");
+            }
+        }
+
+        protected override void OnClosing(CancelEventArgs e)
+        {
+            if (_busy && _ops.Count > 0)
+            {
+                Dialogs.Info(this, "Please wait", "Changes are being applied. Close the app when they're done.");
+                e.Cancel = true;
+                return;
+            }
+            if (_ops.Count > 0 && !Dialogs.Confirm(this, "Discard changes?",
+                    $"You have {_ops.Count} pending change{(_ops.Count == 1 ? "" : "s")} that haven't been applied. Close anyway?", "Close and discard"))
+            {
+                e.Cancel = true;
+                return;
+            }
+            base.OnClosing(e);
+        }
+    }
+}

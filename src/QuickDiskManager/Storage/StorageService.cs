@@ -1,0 +1,433 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Management;
+using System.Text.RegularExpressions;
+using System.Threading;
+
+namespace QuickDiskManager.Storage
+{
+    public sealed class StorageException : Exception
+    {
+        public StorageException(string message) : base(message) { }
+    }
+
+    /// <summary>
+    /// Talks to the Windows Storage Management API (root\Microsoft\Windows\Storage) - the same
+    /// backend the PowerShell Get-Disk / Get-Partition / Format-Volume cmdlets use.
+    /// All methods are blocking; call them from a background thread.
+    /// </summary>
+    public sealed class StorageService
+    {
+        const string StorageNs = @"\\.\root\Microsoft\Windows\Storage";
+        const string CimV2Ns = @"\\.\root\cimv2";
+
+        // GPT partition type GUIDs
+        const string GptEfi = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
+        const string GptMsr = "e3c9e316-0b5c-4db8-817d-f92df00215ae";
+        const string GptBasic = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7";
+        const string GptRecovery = "de94bba4-06d1-4d40-a16a-bfd50179d6ac";
+        const string GptLdmMeta = "5808c8aa-7e8f-42e0-85d2-e1e90434cfb3";
+        const string GptLdmData = "af9b60a0-1431-4f62-bc68-3311714a69ad";
+        const string GptLinuxFs = "0fc63daf-8483-4772-8e79-3d69d8477de4";
+        const string GptLinuxSwap = "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f";
+        const string GptLinuxLvm = "e6d6d379-f507-44c2-a23c-238f2a3df928";
+        const string GptLinuxHome = "933ac7e1-2eb4-4f13-b844-0e14e2aef915";
+        const string GptBiosBoot = "21686148-6449-6e6f-744e-656564454649";
+        const string GptStorageSpaces = "e75caf8f-f680-4cee-afa3-b001e56efc2d";
+
+        static ManagementScope Connect(string ns)
+        {
+            var scope = new ManagementScope(ns);
+            scope.Connect();
+            return scope;
+        }
+
+        static List<ManagementObject> Query(ManagementScope scope, string wql)
+        {
+            using (var searcher = new ManagementObjectSearcher(scope, new ObjectQuery(wql)))
+            {
+                return searcher.Get().Cast<ManagementObject>().ToList();
+            }
+        }
+
+        static long L(object v) => v == null ? 0 : Convert.ToInt64(v);
+        static int I(object v) => v == null ? 0 : Convert.ToInt32(v);
+        static bool B(object v) => v != null && Convert.ToBoolean(v);
+        static string S(object v) => v as string ?? "";
+
+        static char? Letter(object v)
+        {
+            if (v == null) return null;
+            char c;
+            if (v is char ch) c = ch;
+            else
+            {
+                try { c = Convert.ToChar(v); } catch { return null; }
+            }
+            return char.IsLetter(c) ? char.ToUpperInvariant(c) : (char?)null;
+        }
+
+        static string HealthText(object v)
+        {
+            if (v == null) return "";
+            switch (I(v))
+            {
+                case 0: return "Healthy";
+                case 1: return "Warning";
+                case 2: return "Unhealthy";
+                default: return "Unknown";
+            }
+        }
+
+        static string BusText(int bus)
+        {
+            switch (bus)
+            {
+                case 1: return "SCSI";
+                case 2: return "ATAPI";
+                case 3: return "ATA";
+                case 4: return "1394";
+                case 6: return "Fibre";
+                case 7: return "USB";
+                case 8: return "RAID";
+                case 9: return "iSCSI";
+                case 10: return "SAS";
+                case 11: return "SATA";
+                case 12: return "SD";
+                case 13: return "MMC";
+                case 15: return "VHD";
+                case 16: return "Spaces";
+                case 17: return "NVMe";
+                default: return "Other";
+            }
+        }
+
+        static string NormGuid(string g) => (g ?? "").Trim('{', '}', ' ').ToLowerInvariant();
+
+        // ------------------------------------------------------------------ reading
+
+        public List<DiskInfo> ReadAll()
+        {
+            var scope = Connect(StorageNs);
+
+            var volumes = new Dictionary<string, ManagementObject>(StringComparer.OrdinalIgnoreCase);
+            foreach (var v in Query(scope, "SELECT * FROM MSFT_Volume"))
+            {
+                var path = S(v["Path"]);
+                if (path.Length > 0) volumes[path] = v;
+            }
+
+            var partsByDisk = Query(scope, "SELECT * FROM MSFT_Partition")
+                .GroupBy(p => I(p["DiskNumber"]))
+                .ToDictionary(g => g.Key, g => g.OrderBy(p => L(p["Offset"])).ToList());
+
+            var disks = new List<DiskInfo>();
+            foreach (var d in Query(scope, "SELECT * FROM MSFT_Disk"))
+            {
+                int number = I(d["Number"]);
+                int style = I(d["PartitionStyle"]);
+                var disk = new DiskInfo
+                {
+                    Number = number,
+                    Model = S(d["FriendlyName"]).Trim(),
+                    Bus = BusText(I(d["BusType"])),
+                    Style = style == 1 ? "MBR" : style == 2 ? "GPT" : "RAW",
+                    Size = L(d["Size"]),
+                    Health = HealthText(d["HealthStatus"]),
+                    IsOffline = B(d["IsOffline"]),
+                    IsReadOnly = B(d["IsReadOnly"]),
+                    IsBoot = B(d["IsBoot"]),
+                    IsSystem = B(d["IsSystem"]),
+                };
+
+                List<ManagementObject> parts;
+                partsByDisk.TryGetValue(number, out parts);
+                foreach (var p in parts ?? new List<ManagementObject>())
+                    disk.Segments.Add(ReadPartition(disk, p, volumes));
+
+                if (disk.Segments.Any(s => s.TypeName.StartsWith("Dynamic")))
+                    disk.LockReason = "dynamic disk (not supported)";
+                else if (disk.Segments.Any(s => s.TypeName.StartsWith("Storage Spaces")))
+                    disk.LockReason = "part of a storage pool";
+                else if (disk.Style != "RAW" && disk.Segments.Count == 0 && L(d["AllocatedSize"]) > 64 * Fmt.MB)
+                    disk.LockReason = "partitions could not be read";
+
+                disk.Normalize();
+                disks.Add(disk);
+            }
+            return disks.OrderBy(x => x.Number).ToList();
+        }
+
+        static Segment ReadPartition(DiskInfo disk, ManagementObject p, Dictionary<string, ManagementObject> volumes)
+        {
+            var seg = new Segment
+            {
+                DiskNumber = disk.Number,
+                PartitionNumber = (uint)I(p["PartitionNumber"]),
+                Offset = L(p["Offset"]),
+                Size = L(p["Size"]),
+                Letter = Letter(p["DriveLetter"]),
+                IsBoot = B(p["IsBoot"]),
+                IsSystem = B(p["IsSystem"]),
+                IsActive = B(p["IsActive"]),
+                IsHidden = B(p["IsHidden"]),
+            };
+
+            ManagementObject vol = null;
+            if (p["AccessPaths"] is string[] paths)
+            {
+                foreach (var ap in paths)
+                {
+                    if (ap != null && volumes.TryGetValue(ap, out vol)) { seg.VolumePath = ap; break; }
+                }
+            }
+            if (vol != null)
+            {
+                seg.Label = S(vol["FileSystemLabel"]);
+                seg.FileSystem = S(vol["FileSystem"]);
+                if (seg.FileSystem.Length == 0) seg.FileSystem = "RAW";
+                seg.Health = HealthText(vol["HealthStatus"]);
+                long vs = L(vol["Size"]);
+                if (vs > 0) { seg.VolumeSize = vs; seg.FreeBytes = L(vol["SizeRemaining"]); }
+                if (!seg.Letter.HasValue) seg.Letter = Letter(vol["DriveLetter"]);
+            }
+
+            if (disk.Style == "GPT") ClassifyGpt(seg, NormGuid(S(p["GptType"])), vol != null);
+            else ClassifyMbr(seg, I(p["MbrType"]), vol != null);
+            if (seg.IsSystem && seg.Kind != SegmentKind.System) { seg.Kind = SegmentKind.System; seg.TypeName = "System"; }
+            return seg;
+        }
+
+        static void ClassifyGpt(Segment s, string type, bool hasVolume)
+        {
+            switch (type)
+            {
+                case GptBasic: s.Kind = SegmentKind.Data; s.TypeName = "Basic data"; break;
+                case GptEfi: s.Kind = SegmentKind.System; s.TypeName = "EFI System"; break;
+                case GptMsr: s.Kind = SegmentKind.Reserved; s.TypeName = "MSR (Reserved)"; break;
+                case GptRecovery: s.Kind = SegmentKind.Recovery; s.TypeName = "Recovery"; break;
+                case GptLdmMeta: s.Kind = SegmentKind.Foreign; s.TypeName = "Dynamic (LDM metadata)"; break;
+                case GptLdmData: s.Kind = SegmentKind.Foreign; s.TypeName = "Dynamic (LDM data)"; break;
+                case GptLinuxFs: s.Kind = SegmentKind.Foreign; s.TypeName = "Linux filesystem"; break;
+                case GptLinuxHome: s.Kind = SegmentKind.Foreign; s.TypeName = "Linux /home"; break;
+                case GptLinuxSwap: s.Kind = SegmentKind.Foreign; s.TypeName = "Linux swap"; break;
+                case GptLinuxLvm: s.Kind = SegmentKind.Foreign; s.TypeName = "Linux LVM"; break;
+                case GptBiosBoot: s.Kind = SegmentKind.Foreign; s.TypeName = "BIOS boot"; break;
+                case GptStorageSpaces: s.Kind = SegmentKind.Foreign; s.TypeName = "Storage Spaces"; break;
+                default:
+                    s.Kind = hasVolume ? SegmentKind.Data : SegmentKind.Foreign;
+                    s.TypeName = hasVolume ? "Data" : "Unknown type";
+                    break;
+            }
+            if (s.Kind == SegmentKind.Foreign && s.FileSystem == "") s.FileSystem = "Not readable by Windows";
+        }
+
+        static void ClassifyMbr(Segment s, int type, bool hasVolume)
+        {
+            switch (type)
+            {
+                case 0x07: case 0x0B: case 0x0C: case 0x06: case 0x0E: case 0x01: case 0x04:
+                    s.Kind = SegmentKind.Data; s.TypeName = "Primary"; break;
+                case 0x27: s.Kind = SegmentKind.Recovery; s.TypeName = "Recovery"; break;
+                case 0xEF: s.Kind = SegmentKind.System; s.TypeName = "EFI System"; break;
+                case 0x42: s.Kind = SegmentKind.Foreign; s.TypeName = "Dynamic (LDM)"; break;
+                case 0x83: s.Kind = SegmentKind.Foreign; s.TypeName = "Linux filesystem"; break;
+                case 0x82: s.Kind = SegmentKind.Foreign; s.TypeName = "Linux swap"; break;
+                case 0x8E: s.Kind = SegmentKind.Foreign; s.TypeName = "Linux LVM"; break;
+                case 0x05: case 0x0F: s.Kind = SegmentKind.Foreign; s.TypeName = "Extended"; break;
+                default:
+                    s.Kind = hasVolume ? SegmentKind.Data : SegmentKind.Foreign;
+                    s.TypeName = hasVolume ? "Primary" : $"Unknown (0x{type:X2})";
+                    break;
+            }
+            if (s.Kind == SegmentKind.Foreign && s.FileSystem == "") s.FileSystem = "Not readable by Windows";
+        }
+
+        // ------------------------------------------------------------------ helpers for changes
+
+        static ManagementBaseObject Invoke(ManagementObject obj, string method, string what, Action<ManagementBaseObject> setup = null)
+        {
+            ManagementBaseObject inParams = null;
+            try { inParams = obj.GetMethodParameters(method); } catch (ManagementException) { }
+            if (inParams != null) setup?.Invoke(inParams);
+            var outParams = obj.InvokeMethod(method, inParams, null);
+            uint rv = outParams?["ReturnValue"] == null ? 0u : Convert.ToUInt32(outParams["ReturnValue"]);
+            if (rv != 0)
+            {
+                string ext = null;
+                try { ext = outParams["ExtendedStatus"] as string; } catch { }
+                throw new StorageException($"{what} failed: {ErrorText(rv, ext)}");
+            }
+            return outParams;
+        }
+
+        static string ErrorText(uint code, string extended)
+        {
+            if (!string.IsNullOrEmpty(extended))
+            {
+                var m = Regex.Match(extended, "Message\\s*=\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
+                if (m.Success && m.Groups[1].Value.Trim().Length > 0)
+                    return m.Groups[1].Value.Replace("\\\"", "\"").Replace("\\\\", "\\").Trim() + $" (code {code})";
+            }
+            switch (code)
+            {
+                case 1: return "Not supported (code 1)";
+                case 2: return "Unspecified error (code 2)";
+                case 3: return "Timed out (code 3)";
+                case 4: return "Failed (code 4)";
+                case 5: return "Invalid parameter (code 5)";
+                case 40001: return "Access denied (code 40001)";
+                case 40002: return "Not enough resources (code 40002)";
+                default: return $"Windows returned error code {code}";
+            }
+        }
+
+        static ManagementObject FindDisk(ManagementScope scope, int number)
+        {
+            var d = Query(scope, $"SELECT * FROM MSFT_Disk WHERE Number = {number}").FirstOrDefault();
+            if (d == null) throw new StorageException($"Disk {number} was not found.");
+            return d;
+        }
+
+        static ManagementObject FindPartition(ManagementScope scope, int disk, long offset)
+        {
+            var p = Query(scope, $"SELECT * FROM MSFT_Partition WHERE DiskNumber = {disk}")
+                .FirstOrDefault(x => L(x["Offset"]) == offset);
+            if (p == null) throw new StorageException($"The partition at offset {Fmt.Size(offset)} on disk {disk} was not found.");
+            return p;
+        }
+
+        /// <summary>Finds the volume on a partition. A new partition's volume can take a moment to appear.</summary>
+        static ManagementObject FindVolume(ManagementScope scope, int disk, long offset)
+        {
+            for (int attempt = 0; attempt < 20; attempt++)
+            {
+                var part = FindPartition(scope, disk, offset);
+                if (part["AccessPaths"] is string[] paths && paths.Length > 0)
+                {
+                    var vols = Query(scope, "SELECT * FROM MSFT_Volume");
+                    foreach (var ap in paths)
+                    {
+                        var v = vols.FirstOrDefault(x => string.Equals(S(x["Path"]), ap, StringComparison.OrdinalIgnoreCase));
+                        if (v != null) return v;
+                    }
+                }
+                Thread.Sleep(500);
+            }
+            throw new StorageException("Windows did not create a volume for this partition.");
+        }
+
+        // ------------------------------------------------------------------ changes
+
+        public (long Min, long Max) GetSupportedSize(int disk, long offset)
+        {
+            var scope = Connect(StorageNs);
+            var part = FindPartition(scope, disk, offset);
+            var o = Invoke(part, "GetSupportedSize", "Checking supported sizes");
+            return (L(o["SizeMin"]), L(o["SizeMax"]));
+        }
+
+        public void SetLetter(int disk, long offset, char? newLetter)
+        {
+            var scope = Connect(StorageNs);
+            var part = FindPartition(scope, disk, offset);
+            var current = Letter(part["DriveLetter"]);
+            if (current == newLetter) return;
+            if (current.HasValue)
+            {
+                Invoke(part, "RemoveAccessPath", $"Removing {current}:", p => p["AccessPath"] = current + ":\\");
+                part = FindPartition(scope, disk, offset);
+            }
+            if (newLetter.HasValue)
+            {
+                Invoke(part, "AddAccessPath", $"Assigning {newLetter}:", p =>
+                {
+                    p["AccessPath"] = newLetter + ":\\";
+                    p["AssignDriveLetter"] = false;
+                });
+            }
+        }
+
+        public void SetLabel(int disk, long offset, string label)
+        {
+            var scope = Connect(StorageNs);
+            string path = S(FindVolume(scope, disk, offset)["Path"]);
+            var cim = Connect(CimV2Ns);
+            var vol = Query(cim, "SELECT * FROM Win32_Volume")
+                .FirstOrDefault(v => string.Equals(S(v["DeviceID"]), path, StringComparison.OrdinalIgnoreCase));
+            if (vol == null) throw new StorageException("Could not find the volume to rename.");
+            vol["Label"] = label ?? "";
+            vol.Put();
+        }
+
+        public void Format(int disk, long offset, string fileSystem, string label, bool quick)
+        {
+            var scope = Connect(StorageNs);
+            var vol = FindVolume(scope, disk, offset);
+            Invoke(vol, "Format", "Format", p =>
+            {
+                p["FileSystem"] = fileSystem;
+                p["FileSystemLabel"] = label ?? "";
+                p["Full"] = !quick;
+                p["Force"] = true;
+            });
+        }
+
+        public void Resize(int disk, long offset, long size)
+        {
+            var scope = Connect(StorageNs);
+            var part = FindPartition(scope, disk, offset);
+            Invoke(part, "Resize", "Resize", p => p["Size"] = (ulong)size);
+        }
+
+        public void Delete(int disk, long offset)
+        {
+            var scope = Connect(StorageNs);
+            var part = FindPartition(scope, disk, offset);
+            Invoke(part, "DeleteObject", "Delete partition");
+        }
+
+        /// <summary>Creates a partition and returns the offset Windows actually used.</summary>
+        public long CreatePartition(int disk, long offset, long size)
+        {
+            var scope = Connect(StorageNs);
+            var d = FindDisk(scope, disk);
+            var o = Invoke(d, "CreatePartition", "Create partition", p =>
+            {
+                p["Offset"] = (ulong)offset;
+                p["Size"] = (ulong)size;
+            });
+            if (o["CreatedPartition"] is ManagementBaseObject created && created["Offset"] != null)
+                return L(created["Offset"]);
+            return offset;
+        }
+
+        public void Initialize(int disk, string style)
+        {
+            var scope = Connect(StorageNs);
+            var d = FindDisk(scope, disk);
+            Invoke(d, "Initialize", "Initialize disk", p => p["PartitionStyle"] = (ushort)(style == "MBR" ? 1 : 2));
+        }
+
+        public void SetOnline(int disk, bool online)
+        {
+            var scope = Connect(StorageNs);
+            var d = FindDisk(scope, disk);
+            if (online)
+            {
+                Invoke(d, "Online", "Bring disk online");
+                try
+                {
+                    d = FindDisk(scope, disk);
+                    if (B(d["IsReadOnly"])) Invoke(d, "SetAttributes", "Clear read-only", p => p["IsReadOnly"] = false);
+                }
+                catch (StorageException) { /* still online, just read-only */ }
+            }
+            else
+            {
+                Invoke(d, "Offline", "Take disk offline");
+            }
+        }
+    }
+}
