@@ -2,38 +2,57 @@
 
 A fast, portable alternative to Windows **Disk Management** (`diskmgmt.msc`).
 
-Disk Management waits on the Virtual Disk Service, which on some PCs takes a minute or more to start.
-Quick Disk Manager uses the Windows Storage Management API instead (the same backend as the
-PowerShell `Get-Disk` / `Get-Partition` / `Format-Volume` cmdlets), so it opens in a couple of seconds.
+[![Latest release](https://img.shields.io/github/v/release/3d33p/quick-disk-manager)](https://github.com/3d33p/quick-disk-manager/releases/latest)
+[![Build](https://github.com/3d33p/quick-disk-manager/actions/workflows/build.yml/badge.svg)](https://github.com/3d33p/quick-disk-manager/actions/workflows/build.yml)
+[![License: GPL v3](https://img.shields.io/badge/license-GPLv3-blue.svg)](LICENSE)
+
+## Why
+
+On some PCs Disk Management sits on **"Connecting to Virtual Disk Service..."** for a minute or more every
+time it opens. Quick Disk Manager doesn't use that service. It talks to the Windows Storage Management API
+instead (the same backend as the PowerShell `Get-Disk` / `Get-Partition` / `Format-Volume` cmdlets),
+so it opens in a couple of seconds.
 
 ## Features
 
-- Disk list with bus type, partition style, size, unallocated space, health and role
-- Visual disk map, like Disk Management's, with a used-space bar per volume
-- **Queued changes**: every action is previewed first and only runs when you click **Apply**,
-  with **Undo last** and **Discard all**
-- Change or remove drive letters, rename, format (NTFS, exFAT, FAT32, ReFS),
-  shrink or extend, create and delete partitions, initialize new disks (GPT/MBR), take disks offline/online
-- Light and dark mode that follow the Windows setting, including the title bar
-- Safety rails: boot and EFI partitions can't be formatted or deleted, deleting needs a typed confirmation,
-  dynamic disks and storage-pool disks are shown read-only, and partitions Windows can't read
-  (Linux, LVM...) are clearly marked
-- One small portable `.exe`, no install. Runs on Windows 10 and 11 (uses the built-in .NET Framework 4.8)
+- **Disk overview**: model, bus (NVMe, SATA, USB...), partition style, size, unallocated space, health and role
+- **Visual disk map** like Disk Management's, with a used-space bar on every volume
+- **Queued changes**: every action is previewed first and only runs when you click **Apply**.
+  Changed partitions are outlined on the map, and you can **Undo last** or **Discard all** at any time
+- **Partition tools**: change or remove drive letters, rename, format (NTFS, exFAT, FAT32, ReFS),
+  shrink or extend, create and delete partitions, initialize new disks (GPT or MBR), take disks offline or online
+- **Light and dark mode** that follow your Windows setting, title bar included
+- **Doesn't get in the way**: it runs as a normal app and asks for administrator rights only when you apply
+  changes, so other apps' hotkeys (Print Screen tools, Discord push-to-talk...) keep working while it's open
+- **Safety rails**: boot and EFI partitions can't be formatted or deleted, destructive changes are shown in red
+  and confirmed before they run, dynamic disks and storage-pool disks are read-only, and partitions Windows
+  can't read (Linux, LVM...) are clearly marked
+- **Portable**: one small `.exe`, nothing to install. Works on Windows 10 and 11 using the built-in .NET Framework 4.8
 
 ## Download
 
-Get `QuickDiskManager.exe` from the [Releases](../../releases) page and run it.
-It asks for administrator rights, which Windows requires for any disk change.
+Grab `QuickDiskManager.exe` from the [latest release](https://github.com/3d33p/quick-disk-manager/releases/latest)
+and run it from anywhere.
 
-> Windows SmartScreen may warn about an unsigned app the first time. Click **More info → Run anyway**,
-> or check the file against the `.sha256` published with the release.
+> The exe isn't code-signed, so Windows SmartScreen may show **"Windows protected your PC"** the first time.
+> Click **More info → Run anyway**. You can check the download against the `.sha256` file published with each release:
+> `Get-FileHash .\QuickDiskManager.exe -Algorithm SHA256`
 
-## Notes
+## How to use
 
-- Taking a disk offline or online happens immediately; everything else is queued.
-- Operations run in the order listed. If one fails, the ones after it are skipped and nothing else is changed.
-- Resizing can only grow a partition into unallocated space directly after it, same as Disk Management.
-- Always keep backups before formatting, deleting or resizing partitions.
+1. Pick a disk at the top. Its partitions appear on the map and in the list below.
+2. Select a partition (or unallocated space) and choose an action: **Change letter**, **Format**, **New partition**...
+3. Each action is added to **Pending changes** on the right and shown in the preview. Nothing has changed yet.
+4. Click **Apply changes**, check the list, confirm, and approve the Windows administrator prompt.
+   The changes run in order and the disk list refreshes when they're done.
+
+Good to know:
+
+- **Take offline / Bring online** happens immediately instead of being queued.
+- If a change fails, the ones after it are skipped and you're told exactly what was and wasn't done.
+- Partitions can only grow into unallocated space directly after them, same as Disk Management.
+- Double-click a partition, or use **Open**, to open it in File Explorer. **F5** refreshes.
+- Formatting and deleting erase data. Keep backups.
 
 ## Building
 
@@ -45,20 +64,27 @@ dotnet build src/QuickDiskManager/QuickDiskManager.csproj -c Release
 
 The exe is written to `src/QuickDiskManager/bin/Release/net48/QuickDiskManager.exe`.
 
-## Branches
+## Contributing
 
-- `main` is stable: it always matches the latest release.
+- `main` is stable and always matches the latest release.
 - `dev` is where work happens. Every push to `dev` builds a test exe (Actions tab → the run → Artifacts).
-- When `dev` is ready, merge it into `main` and tag the release.
+- Pull requests go to `dev`. When `dev` is ready, it's merged into `main` and tagged.
+
+Bug reports and ideas are welcome in [Issues](https://github.com/3d33p/quick-disk-manager/issues).
 
 ## Releasing
 
-Push a version tag on `main` and GitHub Actions builds the exe and attaches it to a new release:
+Push a version tag on `main` and GitHub Actions builds the exe and publishes the release:
 
 ```
-git tag v1.0.0
-git push origin v1.0.0
+git tag v1.1.0
+git push origin v1.1.0
 ```
 
 Tags with a suffix such as `v1.1.0-beta` are published as pre-releases.
-Every push to `main` or `dev` and every pull request also builds the exe as a downloadable workflow artifact.
+
+## License
+
+Quick Disk Manager is free software, released under the [GNU General Public License v3.0](LICENSE).
+You can use, study, share and modify it; if you distribute a modified version, it must stay under the GPL
+with its source code available.

@@ -16,7 +16,7 @@
     <Version Condition="'$(Version)' == ''">0.1.0</Version>
     <Product>Quick Disk Manager</Product>
     <Description>A fast, portable alternative to Windows Disk Management.</Description>
-    <Copyright>Copyright © 2026</Copyright>
+    <Copyright>Copyright © 2026 3d33p. Licensed under GPL-3.0.</Copyright>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <DebugType>none</DebugType>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
