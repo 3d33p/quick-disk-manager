@@ -4,9 +4,9 @@
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">
     <security>
       <requestedPrivileges xmlns="urn:schemas-microsoft-com:asm.v3">
-        <!-- Runs as the normal user so global hotkeys (Print Screen, Discord...) keep working.
-             Changes are applied by an elevated copy of the app, started only when needed. -->
-        <requestedExecutionLevel level="asInvoker" uiAccess="false" />
+        <!-- One administrator prompt at launch; every change then runs directly.
+             (While an admin window has focus, hotkeys of non-admin apps don't receive keys.) -->
+        <requestedExecutionLevel level="requireAdministrator" uiAccess="false" />
       </requestedPrivileges>
     </security>
   </trustInfo>

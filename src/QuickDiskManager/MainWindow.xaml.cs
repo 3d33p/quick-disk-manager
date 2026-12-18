@@ -49,7 +49,7 @@ namespace QuickDiskManager
             ThemeManager.Changed += DrawMap;
 
             var v = Assembly.GetExecutingAssembly().GetName().Version;
-            Title = $"Quick Disk Manager {v.Major}.{v.Minor}.{v.Build}" + (Elevation.IsAdmin ? "  (administrator)" : "");
+            Title = $"Quick Disk Manager {v.Major}.{v.Minor}.{v.Build}";
 
             OpsList.ItemsSource = _ops;
             _ops.CollectionChanged += (s, e) => UpdatePendingPanel();

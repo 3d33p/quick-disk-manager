@@ -28,8 +28,6 @@ so it opens in a couple of seconds.
   counters (temperature, wear, power-on hours, read/write errors)
 - **Stays up to date**: the list refreshes by itself when you plug in, remove or mount a drive
 - **Light and dark mode** that follow your Windows setting, title bar included
-- **Doesn't get in the way**: it runs as a normal app and asks for administrator rights only when you apply
-  changes, so other apps' hotkeys (Print Screen tools, Discord push-to-talk...) keep working while it's open
 - **Safety rails**: boot and EFI partitions can't be formatted or deleted, destructive changes are shown in red
   and confirmed before they run, dynamic disks and storage-pool disks are read-only, and partitions Windows
   can't read (Linux, LVM...) are clearly marked
@@ -38,7 +36,8 @@ so it opens in a couple of seconds.
 ## Download
 
 Grab `QuickDiskManager.exe` from the [latest release](https://github.com/3d33p/quick-disk-manager/releases/latest)
-and run it from anywhere.
+and run it from anywhere. It asks for administrator rights once when it starts, which Windows requires
+for disk changes and health data.
 
 > The exe isn't code-signed, so Windows SmartScreen may show **"Windows protected your PC"** the first time.
 > Click **More info → Run anyway**. You can check the download against the `.sha256` file published with each release:
@@ -49,7 +48,7 @@ and run it from anywhere.
 1. Pick a disk at the top. Its partitions appear on the map and in the list below.
 2. Select a partition (or unallocated space) and choose an action: **Change letter**, **Format**, **New partition**...
 3. Each action is added to **Pending changes** on the right and shown in the preview. Nothing has changed yet.
-4. Click **Apply changes**, check the list, confirm, and approve the Windows administrator prompt.
+4. Click **Apply changes**, check the list and confirm.
    The changes run in order and the disk list refreshes when they're done.
 
 Good to know:
@@ -59,7 +58,8 @@ Good to know:
 - Partitions can only grow into unallocated space directly after them, same as Disk Management.
 - Right-click a partition (in the list or on the map) or a disk for its actions.
 - Double-click a partition to open it in File Explorer; double-click a disk for its details.
-- Health counters usually need administrator rights; the details window asks only if they're needed.
+- Because it runs as administrator, Windows doesn't pass key presses to hotkeys of normal apps
+  (Print Screen tools, Discord keybinds...) while Quick Disk Manager is the active window.
 
 Keyboard shortcuts:
 
