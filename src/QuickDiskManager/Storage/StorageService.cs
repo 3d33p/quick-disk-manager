@@ -279,6 +279,8 @@ namespace QuickDiskManager.Storage
                 case 5: return "Invalid parameter (code 5)";
                 case 40001: return "Access denied (code 40001)";
                 case 40002: return "Not enough resources (code 40002)";
+                case 41000: return "The disk isn't initialized yet (code 41000)";
+                case 41001: return "The disk is already initialized (code 41001)";
                 default: return $"Windows returned error code {code}";
             }
         }
@@ -474,7 +476,14 @@ namespace QuickDiskManager.Storage
         {
             var scope = Connect(StorageNs);
             var d = FindDisk(scope, disk);
-            Invoke(d, "Initialize", "Initialize disk", p => p["PartitionStyle"] = (ushort)(style == "MBR" ? 1 : 2));
+            int want = style == "MBR" ? 1 : 2;
+            int current = I(d["PartitionStyle"]);
+            // After a clean, Windows often leaves removable drives (USB sticks, SD cards) initialized as they were.
+            if (current == want) return;
+            if (current != 0)
+                throw new StorageException($"Initialize disk failed: Windows kept this disk as {(current == 1 ? "MBR" : "GPT")} after cleaning it " +
+                                           $"(it does this for many USB drives), so it can't be switched to {style} here. The disk is empty and ready for new partitions.");
+            Invoke(d, "Initialize", "Initialize disk", p => p["PartitionStyle"] = (ushort)want);
         }
 
         /// <summary>Removes every partition (including OEM/recovery) and leaves the disk uninitialized (RAW).</summary>
