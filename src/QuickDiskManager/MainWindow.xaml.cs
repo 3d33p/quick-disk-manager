@@ -420,11 +420,14 @@ namespace QuickDiskManager
                 cell.MouseLeftButtonUp += (s, e) => PartGrid.SelectedItem = ((FrameworkElement)s).Tag;
                 cell.MouseRightButtonUp += (s, e) =>
                 {
-                    PartGrid.SelectedItem = ((FrameworkElement)s).Tag;
-                    _partMenu.PlacementTarget = (UIElement)s;
-                    _partMenu.Placement = System.Windows.Controls.Primitives.PlacementMode.MousePoint;
-                    _partMenu.IsOpen = true;
                     e.Handled = true;
+                    PartGrid.SelectedItem = ((FrameworkElement)s).Tag;   // redraws the map, so don't anchor to this cell
+                    Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        _partMenu.PlacementTarget = MapGrid;
+                        _partMenu.Placement = System.Windows.Controls.Primitives.PlacementMode.MousePoint;
+                        _partMenu.IsOpen = true;
+                    }), DispatcherPriority.Input);
                 };
 
                 Grid.SetColumn(cell, col++);
@@ -454,9 +457,10 @@ namespace QuickDiskManager
                 : null;
             BtnFormat.IsEnabled = data && !p.IsProtected;
             BtnNew.IsEnabled = editable && p != null && p.IsFree && d.Style != "RAW";
-            BtnDelete.IsEnabled = part && !p.IsProtected;
+            BtnDelete.IsEnabled = part && !p.IsProtected && !(p.IsPendingNew && p.Kind == SegmentKind.Reserved);
             BtnInit.IsEnabled = ok && d.Style == "RAW" && !d.IsOffline;
-            BtnClean.IsEnabled = ok && d.Style != "RAW" && !d.IsBoot && !d.IsSystem && !d.IsOffline && !d.IsReadOnly;
+            BtnClean.IsEnabled = ok && d.Style != "RAW" && d.Segments.Any(s => !s.IsFree)
+                                 && !d.IsBoot && !d.IsSystem && !d.IsOffline && !d.IsReadOnly;
             BtnDetails.IsEnabled = d != null;
             BtnOnline.IsEnabled = ok && !d.IsBoot && !d.IsSystem && !d.HasPending;
             BtnOnline.Content = d != null && d.IsOffline ? "Bring online" : "Take offline";

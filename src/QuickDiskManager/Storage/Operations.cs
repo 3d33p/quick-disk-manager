@@ -289,6 +289,15 @@ namespace QuickDiskManager.Storage
             if (disk.Style != "RAW") throw new InvalidOperationException("This disk is already initialized.");
             disk.Style = Style;
             disk.Segments.Clear();
+            if (Style == "GPT" && disk.Size >= 16 * Fmt.GB)
+            {
+                // Windows creates a 16 MB Microsoft Reserved partition when it initializes a GPT disk.
+                disk.Segments.Add(new Segment
+                {
+                    Kind = SegmentKind.Reserved, DiskNumber = disk.Number, Offset = Fmt.MB, Size = 16 * Fmt.MB,
+                    TypeName = "MSR (Reserved)", IsHidden = true, IsPendingNew = true, PendingNote = "new",
+                });
+            }
             disk.Normalize();
         }
 

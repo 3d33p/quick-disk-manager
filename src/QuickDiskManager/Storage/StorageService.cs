@@ -433,6 +433,32 @@ namespace QuickDiskManager.Storage
         {
             var scope = Connect(StorageNs);
             var d = FindDisk(scope, disk);
+
+            // The real layout can differ slightly from the preview (Windows adds a Reserved partition when it
+            // initializes a GPT disk, for example). Move the new partition past anything in the way, and trim it
+            // to fit, as long as that only costs a little space.
+            var taken = Query(scope, $"SELECT * FROM MSFT_Partition WHERE DiskNumber = {disk}")
+                .Select(p => new { Start = L(p["Offset"]), End = L(p["Offset"]) + L(p["Size"]) })
+                .OrderBy(p => p.Start).ToList();
+            long start = offset, end = offset + size;
+            for (int pass = 0; pass < 8; pass++)
+            {
+                bool moved = false;
+                foreach (var t in taken)
+                {
+                    if (t.Start >= end || t.End <= start) continue;           // no overlap
+                    if (t.Start <= start) start = (t.End + Fmt.MB - 1) / Fmt.MB * Fmt.MB;
+                    else end = t.Start;
+                    moved = true;
+                }
+                if (!moved) break;
+            }
+            long fitted = (end - start) / Fmt.MB * Fmt.MB;
+            if (fitted < size - 64 * Fmt.MB || fitted < 8 * Fmt.MB)
+                throw new StorageException($"Create partition failed: another partition already uses part of that space (only {Fmt.Size(Math.Max(0, fitted))} is free there).");
+            offset = start;
+            size = fitted;
+
             var o = Invoke(d, "CreatePartition", "Create partition", p =>
             {
                 p["Offset"] = (ulong)offset;
