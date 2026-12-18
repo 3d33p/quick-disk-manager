@@ -630,8 +630,56 @@ namespace QuickDiskManager.Storage
         [DllImport("cfgmgr32.dll")]
         static extern int CM_Get_DevNode_Status(out uint status, out uint problem, uint devInst, int flags);
         [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
-        static extern int CM_Request_Device_EjectW(uint devInst, out int vetoType, StringBuilder vetoName, int nameLength, int flags);
+        static extern int CM_Request_Device_EjectW(uint devInst, out int vetoType, [Out] char[] vetoName, int nameLength, int flags);
         const uint DN_REMOVABLE = 0x00004000;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security,
+                                                                             uint disposition, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool DeviceIoControl(Microsoft.Win32.SafeHandles.SafeFileHandle device, uint code, IntPtr inBuffer, int inSize,
+                                           IntPtr outBuffer, int outSize, out int returned, IntPtr overlapped);
+        const uint FSCTL_LOCK_VOLUME = 0x00090018;
+        const uint FSCTL_DISMOUNT_VOLUME = 0x00090020;
+
+        /// <summary>
+        /// Flushes, locks and dismounts the disk's volumes, like File Explorer does before an eject.
+        /// Returns the handles (keep them open until the eject is done) and the names of volumes still in use.
+        /// </summary>
+        List<Microsoft.Win32.SafeHandles.SafeFileHandle> LockVolumes(int disk, List<string> busy)
+        {
+            var held = new List<Microsoft.Win32.SafeHandles.SafeFileHandle>();
+            var scope = Connect(StorageNs);
+            var volumes = Query(scope, "SELECT * FROM MSFT_Volume").ToList();
+            foreach (var part in Query(scope, $"SELECT * FROM MSFT_Partition WHERE DiskNumber = {disk}"))
+            {
+                if (!(part["AccessPaths"] is string[] paths)) continue;
+                string guidPath = paths.FirstOrDefault(p => p != null && p.StartsWith(@"\\?\Volume{", StringComparison.OrdinalIgnoreCase));
+                if (guidPath == null) continue;
+                var vol = volumes.FirstOrDefault(v => string.Equals(S(v["Path"]), guidPath, StringComparison.OrdinalIgnoreCase));
+                string name = vol != null ? VolumeName(vol) : "a volume";
+
+                var h = CreateFileW(guidPath.TrimEnd('\\'), 0xC0000000 /* read|write */, 3 /* share read|write */, IntPtr.Zero, 3 /* open existing */, 0, IntPtr.Zero);
+                if (h.IsInvalid) { h.Dispose(); continue; }   // no rights to lock (not admin) - let Windows decide
+                bool locked = false;
+                for (int i = 0; i < 5 && !locked; i++)
+                {
+                    locked = DeviceIoControl(h, FSCTL_LOCK_VOLUME, IntPtr.Zero, 0, IntPtr.Zero, 0, out _, IntPtr.Zero);
+                    if (!locked) Thread.Sleep(400);
+                }
+                if (locked)
+                {
+                    DeviceIoControl(h, FSCTL_DISMOUNT_VOLUME, IntPtr.Zero, 0, IntPtr.Zero, 0, out _, IntPtr.Zero);
+                    held.Add(h);
+                }
+                else
+                {
+                    busy.Add(name);
+                    h.Dispose();
+                }
+            }
+            return held;
+        }
 
         /// <summary>Safely removes a USB drive or card, like "Eject" in File Explorer.</summary>
         public void Eject(int disk)
@@ -651,18 +699,40 @@ namespace QuickDiskManager.Storage
                 target = parent;
             }
 
-            var vetoName = new StringBuilder(260);
-            int result = CM_Request_Device_EjectW(target, out int veto, vetoName, vetoName.Capacity, 0);
-            if (result == 0 && veto == 0) return;
-            string who = vetoName.Length > 0 ? $" ({vetoName})" : "";
+            var busy = new List<string>();
+            var held = LockVolumes(disk, busy);
+            int result = 0, veto = 0;
+            string who = "";
+            try
+            {
+                // A freshly plugged-in drive can be briefly busy (antivirus, indexing): try a few times.
+                for (int attempt = 0; attempt < 4; attempt++)
+                {
+                    var buffer = new char[512];
+                    result = CM_Request_Device_EjectW(target, out veto, buffer, buffer.Length, 0);
+                    if (result == 0 && veto == 0) return;
+                    int end = Array.IndexOf(buffer, '\0');
+                    who = new string(buffer, 0, end < 0 ? buffer.Length : end).Trim();
+                    Thread.Sleep(800);
+                }
+            }
+            finally
+            {
+                foreach (var h in held) h.Dispose();   // unlock if the eject didn't happen
+            }
+
+            if (busy.Count > 0)
+                throw new StorageException($"Windows couldn't eject it because {string.Join(" and ", busy)} is still in use. " +
+                                           "Close any File Explorer windows, programs or files open on it, then try again.");
             switch (veto)
             {
-                case 2: case 3: case 4: case 5:
-                    throw new StorageException($"Windows couldn't eject it because a program or service is still using it{who}. Close anything that has files open on the drive and try again.");
+                case 2: case 3: case 4: case 5: case 6:
+                    throw new StorageException("Windows couldn't eject it because something is still using the drive " +
+                                               "(an open File Explorer window, a program, or antivirus scanning it). Close those and try again.");
                 case 12:
                     throw new StorageException("Windows needs administrator rights to eject this device.");
                 default:
-                    throw new StorageException($"Windows refused to eject the device (reason {veto}{who}, code {result}).");
+                    throw new StorageException($"Windows refused to eject the device (reason {veto}, code {result})." + (who.Length > 0 ? $" Blocked by: {who}" : ""));
             }
         }
 

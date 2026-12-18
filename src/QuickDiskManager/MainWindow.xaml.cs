@@ -478,7 +478,7 @@ namespace QuickDiskManager
             BtnNew.IsEnabled = editable && p != null && p.IsFree && d.Style != "RAW";
             BtnDelete.IsEnabled = part && !p.IsProtected && !(p.IsPendingNew && p.Kind == SegmentKind.Reserved);
             BtnInit.IsEnabled = ok && d.Style == "RAW" && !d.IsOffline;
-            BtnClean.IsEnabled = ok && d.Style != "RAW" && d.Segments.Any(s => !s.IsFree)
+            BtnClean.IsEnabled = ok && d.Style != "RAW" && d.Segments.Any(s => !s.IsFree && !s.IsPendingNew)
                                  && !d.IsBoot && !d.IsSystem && !d.IsOffline && !d.IsReadOnly;
             BtnDetails.IsEnabled = d != null;
             bool emptyDisk = d != null && d.Segments.All(s => s.IsFree || s.Kind == SegmentKind.Reserved);
