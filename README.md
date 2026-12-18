@@ -20,7 +20,13 @@ so it opens in a couple of seconds.
 - **Queued changes**: every action is previewed first and only runs when you click **Apply**.
   Changed partitions are outlined on the map, and you can **Undo last** or **Discard all** at any time
 - **Partition tools**: change or remove drive letters, rename, format (NTFS, exFAT, FAT32, ReFS),
-  shrink or extend, create and delete partitions, initialize new disks (GPT or MBR), take disks offline or online
+  shrink or extend with a live preview of the space left, create and delete partitions,
+  initialize new disks (GPT or MBR), take disks offline or online
+- **Clean disk**: remove every partition in one step (also clears dynamic disks and leftovers from other
+  operating systems), then optionally initialize it again as GPT or MBR
+- **Details & health**: model, serial number, firmware, sector size and disk ID, plus the drive's own health
+  counters (temperature, wear, power-on hours, read/write errors)
+- **Stays up to date**: the list refreshes by itself when you plug in, remove or mount a drive
 - **Light and dark mode** that follow your Windows setting, title bar included
 - **Doesn't get in the way**: it runs as a normal app and asks for administrator rights only when you apply
   changes, so other apps' hotkeys (Print Screen tools, Discord push-to-talk...) keep working while it's open
@@ -51,7 +57,22 @@ Good to know:
 - **Take offline / Bring online** happens immediately instead of being queued.
 - If a change fails, the ones after it are skipped and you're told exactly what was and wasn't done.
 - Partitions can only grow into unallocated space directly after them, same as Disk Management.
-- Double-click a partition, or use **Open**, to open it in File Explorer. **F5** refreshes.
+- Right-click a partition (in the list or on the map) or a disk for its actions.
+- Double-click a partition to open it in File Explorer; double-click a disk for its details.
+- Health counters usually need administrator rights; the details window asks only if they're needed.
+
+Keyboard shortcuts:
+
+| Key | Action |
+|---|---|
+| Enter | Open the partition in File Explorer |
+| F2 | Rename |
+| Del | Delete partition |
+| Ctrl+N | New partition |
+| Ctrl+I | Disk details & health |
+| Ctrl+Z | Undo last change |
+| Ctrl+S or Ctrl+Enter | Apply changes |
+| F5 | Refresh |
 - Formatting and deleting erase data. Keep backups.
 
 ## Building

@@ -16,6 +16,11 @@ namespace QuickDiskManager
                 Shutdown(Elevation.RunHelper(e.Args[1], e.Args[2]));
                 return;
             }
+            if (e.Args.Length == 3 && e.Args[0] == "--health" && int.TryParse(e.Args[1], out int disk))
+            {
+                Shutdown(Elevation.RunHealthHelper(disk, e.Args[2]));
+                return;
+            }
 
             DispatcherUnhandledException += OnUnhandled;
             ThemeManager.Init(this);

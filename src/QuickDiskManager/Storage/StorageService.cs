@@ -451,6 +451,137 @@ namespace QuickDiskManager.Storage
             Invoke(d, "Initialize", "Initialize disk", p => p["PartitionStyle"] = (ushort)(style == "MBR" ? 1 : 2));
         }
 
+        /// <summary>Removes every partition (including OEM/recovery) and leaves the disk uninitialized (RAW).</summary>
+        public void Clean(int disk)
+        {
+            var scope = Connect(StorageNs);
+            var d = FindDisk(scope, disk);
+            if (B(d["IsBoot"]) || B(d["IsSystem"])) throw new StorageException("The Windows disk can't be cleaned.");
+            Invoke(d, "Clear", "Clean disk", p =>
+            {
+                p["RemoveData"] = true;
+                p["RemoveOEM"] = true;
+                p["ZeroOutEntireDisk"] = false;
+            });
+        }
+
+        // ------------------------------------------------------------------ details & health
+
+        static void Row(List<KeyValuePair<string, string>> rows, string name, string value)
+        {
+            if (!string.IsNullOrWhiteSpace(value)) rows.Add(new KeyValuePair<string, string>(name, value.Trim()));
+        }
+
+        static bool Has(ManagementBaseObject o, string prop)
+        {
+            try { return o[prop] != null; } catch (ManagementException) { return false; }
+        }
+
+        static ManagementObject FindPhysicalDisk(ManagementScope scope, int disk) =>
+            Query(scope, "SELECT * FROM MSFT_PhysicalDisk").FirstOrDefault(p => S(p["DeviceId"]) == disk.ToString());
+
+        /// <summary>Identity and layout facts about a disk. Works without administrator rights.</summary>
+        public List<KeyValuePair<string, string>> GetDiskDetails(int disk)
+        {
+            var scope = Connect(StorageNs);
+            var d = FindDisk(scope, disk);
+            var pd = FindPhysicalDisk(scope, disk);
+            var rows = new List<KeyValuePair<string, string>>();
+
+            Row(rows, "Model", S(d["FriendlyName"]));
+            Row(rows, "Manufacturer", S(d["Manufacturer"]));
+            string serial = S(d["SerialNumber"]);
+            if (serial.Length == 0 && pd != null) serial = S(pd["SerialNumber"]);
+            Row(rows, "Serial number", serial);
+            string fw = S(d["FirmwareVersion"]);
+            if (fw.Length == 0 && pd != null) fw = S(pd["FirmwareVersion"]);
+            Row(rows, "Firmware", fw);
+            Row(rows, "Bus", BusText(I(d["BusType"])));
+
+            if (pd != null)
+            {
+                string media;
+                switch (I(pd["MediaType"]))
+                {
+                    case 3: media = "Hard disk (HDD)"; break;
+                    case 4: media = "Solid-state drive (SSD)"; break;
+                    case 5: media = "Storage-class memory"; break;
+                    default: media = ""; break;
+                }
+                if (Has(pd, "SpindleSpeed"))
+                {
+                    long rpm = L(pd["SpindleSpeed"]);
+                    if (rpm > 0 && rpm < 100000) media += $", {rpm} RPM";
+                }
+                Row(rows, "Type", media);
+            }
+
+            long size = L(d["Size"]);
+            Row(rows, "Capacity", $"{Fmt.Size(size)} ({size:N0} bytes)");
+            int style = I(d["PartitionStyle"]);
+            Row(rows, "Partition style", style == 1 ? "MBR" : style == 2 ? "GPT" : "Not initialized");
+            if (style == 2) Row(rows, "Disk GUID", S(d["Guid"]));
+            if (style == 1 && Has(d, "Signature")) Row(rows, "Disk signature", L(d["Signature"]).ToString("X8"));
+            Row(rows, "Partitions", I(d["NumberOfPartitions"]).ToString());
+            long logical = L(d["LogicalSectorSize"]), physical = L(d["PhysicalSectorSize"]);
+            if (logical > 0) Row(rows, "Sector size", physical > 0 && physical != logical
+                ? $"{logical} bytes logical, {physical} bytes physical" : $"{logical} bytes");
+            Row(rows, "Location", S(d["Location"]));
+            Row(rows, "Health", HealthText(d["HealthStatus"]));
+            return rows;
+        }
+
+        /// <summary>
+        /// The drive's health counters (temperature, wear, power-on hours, errors).
+        /// Windows usually only shares these with administrators.
+        /// </summary>
+        public List<KeyValuePair<string, string>> GetReliability(int disk)
+        {
+            var scope = Connect(StorageNs);
+            var pd = FindPhysicalDisk(scope, disk);
+            if (pd == null) throw new StorageException("Windows doesn't list this disk as a physical drive.");
+            var rc = pd.GetRelated("MSFT_StorageReliabilityCounter").Cast<ManagementObject>().FirstOrDefault();
+            if (rc == null) throw new StorageException("This drive doesn't report health counters to Windows (common for USB drives).");
+
+            var rows = new List<KeyValuePair<string, string>>();
+            Func<string, long?> get = name => Has(rc, name) ? L(rc[name]) : (long?)null;
+
+            var temp = get("Temperature");
+            var tempMax = get("TemperatureMax");
+            if (temp.HasValue && temp > 0)
+                Row(rows, "Temperature", $"{temp} °C" + (tempMax.HasValue && tempMax > 0 ? $" (limit {tempMax} °C)" : ""));
+            var wear = get("Wear");
+            if (wear.HasValue) Row(rows, "Wear", $"{wear}% of rated life used");
+            var hours = get("PowerOnHours");
+            if (hours.HasValue) Row(rows, "Powered on", $"{hours:N0} hours (about {hours / 24.0:N0} days)");
+            var starts = get("StartStopCycleCount");
+            if (starts.HasValue) Row(rows, "Start/stop cycles", $"{starts:N0}");
+            var loads = get("LoadUnloadCycleCount");
+            if (loads.HasValue) Row(rows, "Head load/unload cycles", $"{loads:N0}");
+
+            Action<string, string, string, string> errors = (label, total, corrected, uncorrected) =>
+            {
+                var t = get(total); var c = get(corrected); var u = get(uncorrected);
+                if (!t.HasValue && !u.HasValue) return;
+                var parts = new List<string>();
+                if (t.HasValue) parts.Add($"{t:N0} total");
+                if (c.HasValue) parts.Add($"{c:N0} corrected");
+                if (u.HasValue) parts.Add($"{u:N0} uncorrected");
+                Row(rows, label, string.Join(", ", parts));
+            };
+            errors("Read errors", "ReadErrorsTotal", "ReadErrorsCorrected", "ReadErrorsUncorrected");
+            errors("Write errors", "WriteErrorsTotal", "WriteErrorsCorrected", "WriteErrorsUncorrected");
+
+            var readLat = get("ReadLatencyMax");
+            if (readLat.HasValue && readLat > 0) Row(rows, "Slowest read", $"{readLat:N0} ms");
+            var writeLat = get("WriteLatencyMax");
+            if (writeLat.HasValue && writeLat > 0) Row(rows, "Slowest write", $"{writeLat:N0} ms");
+            Row(rows, "Manufactured", Has(rc, "ManufactureDate") ? S(rc["ManufactureDate"]) : "");
+
+            if (rows.Count == 0) throw new StorageException("This drive reports no health counters to Windows.");
+            return rows;
+        }
+
         public void SetOnline(int disk, bool online)
         {
             var scope = Connect(StorageNs);

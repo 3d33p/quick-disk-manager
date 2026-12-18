@@ -46,8 +46,14 @@
     </DataGrid>
 
     <!-- Map -->
-    <TextBlock x:Name="MapTitle" Grid.Row="2" Grid.Column="0" Margin="0,16,0,6" FontSize="15" FontWeight="SemiBold"
-               Text="Select a disk"/>
+    <DockPanel Grid.Row="2" Grid.Column="0" Margin="0,12,0,6">
+      <Button x:Name="BtnDetails" DockPanel.Dock="Right" Margin="0" Padding="10,4" Click="Details_Click"
+              ToolTip="Model, serial number, firmware and drive health (Ctrl+I)">
+        <TextBlock Text="&#x24D8;  Details &amp; health"/>
+      </Button>
+      <TextBlock x:Name="MapTitle" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center"
+                 TextTrimming="CharacterEllipsis" Text="Select a disk"/>
+    </DockPanel>
     <Grid x:Name="MapGrid" Grid.Row="3" Grid.Column="0" Height="80" Margin="0,0,0,12"/>
 
     <!-- Partitions -->
@@ -74,14 +80,16 @@
 
     <!-- Actions -->
     <WrapPanel x:Name="Actions" Grid.Row="5" Grid.Column="0" Margin="0,12,0,0">
-      <Button x:Name="BtnOpen" Content="Open" Click="Open_Click"/>
+      <Button x:Name="BtnOpen" Content="Open" Click="Open_Click" ToolTip="Open in File Explorer (Enter or double-click)"/>
       <Button x:Name="BtnLetter" Content="Change letter" Click="Letter_Click"/>
       <Button x:Name="BtnNoLetter" Content="Remove letter" Click="NoLetter_Click"/>
-      <Button x:Name="BtnLabel" Content="Rename" Click="Label_Click"/>
+      <Button x:Name="BtnLabel" Content="Rename" Click="Label_Click" ToolTip="Rename (F2)"/>
       <Button x:Name="BtnResize" Content="Shrink / Extend" Click="Resize_Click" ToolTipService.ShowOnDisabled="True"/>
       <Button x:Name="BtnFormat" Content="Format" Click="Format_Click"/>
-      <Button x:Name="BtnNew" Content="New partition" Click="New_Click"/>
-      <Button x:Name="BtnDelete" Content="Delete partition" Style="{StaticResource DangerButton}" Click="Delete_Click"/>
+      <Button x:Name="BtnNew" Content="New partition" Click="New_Click" ToolTip="New partition (Ctrl+N)"/>
+      <Button x:Name="BtnDelete" Content="Delete partition" Style="{StaticResource DangerButton}" Click="Delete_Click" ToolTip="Delete partition (Del)"/>
+      <Button x:Name="BtnClean" Content="Clean disk" Style="{StaticResource DangerButton}" Click="Clean_Click"
+              ToolTip="Remove every partition on this disk"/>
       <Button x:Name="BtnInit" Content="Initialize disk" Click="Init_Click"/>
       <Button x:Name="BtnOnline" Content="Take offline" Click="Online_Click"
               ToolTip="Takes effect immediately (not queued)."/>
@@ -95,13 +103,13 @@
         <TextBlock DockPanel.Dock="Top" TextWrapping="Wrap" Foreground="{DynamicResource SubText}" Margin="0,0,0,12" FontSize="12"
                    Text="Changes are only previewed. Nothing touches your disks until you click Apply."/>
         <StackPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
-          <Button x:Name="BtnApply" Style="{StaticResource AccentButton}" Content="Apply changes" Margin="0,0,0,8" Padding="12,8" Click="Apply_Click"/>
+          <Button x:Name="BtnApply" Style="{StaticResource AccentButton}" Content="Apply changes" Margin="0,0,0,8" Padding="12,8" Click="Apply_Click" ToolTip="Apply changes (Ctrl+S)"/>
           <Grid>
             <Grid.ColumnDefinitions>
               <ColumnDefinition/>
               <ColumnDefinition/>
             </Grid.ColumnDefinitions>
-            <Button x:Name="BtnUndo" Grid.Column="0" Content="Undo last" Margin="0,0,4,0" Click="Undo_Click"/>
+            <Button x:Name="BtnUndo" Grid.Column="0" Content="Undo last" Margin="0,0,4,0" Click="Undo_Click" ToolTip="Undo last (Ctrl+Z)"/>
             <Button x:Name="BtnDiscard" Grid.Column="1" Content="Discard all" Margin="4,0,0,0" Click="Discard_Click"/>
           </Grid>
         </StackPanel>

@@ -37,6 +37,11 @@ namespace QuickDiskManager.UI
 
         static string ExePath => Process.GetCurrentProcess().MainModule.FileName;
 
+        public static bool IsAccessDenied(Exception ex) =>
+            ex is UnauthorizedAccessException ||
+            (ex is System.Management.ManagementException me && me.ErrorCode == System.Management.ManagementStatus.AccessDenied) ||
+            (ex.Message ?? "").IndexOf("denied", StringComparison.OrdinalIgnoreCase) >= 0;
+
         /// <summary>Runs operations in order, stopping at the first failure. onStep gets the index about to run.</summary>
         public static RunResult Execute(IList<PendingOp> ops, StorageService svc, Action<int> onStep)
         {
@@ -166,6 +171,84 @@ namespace QuickDiskManager.UI
                 var r = Execute(ops, new StorageService(), n => w.WriteLine("STEP " + n));
                 w.WriteLine(r.Error == null ? "DONE " + r.Done : $"FAIL {r.Done} {OpCodec.Enc(r.Error)}");
                 return r.Error == null ? 0 : 1;
+            }
+        }
+
+        // ------------------------------------------------------------------ health counters
+
+        public sealed class HealthResult
+        {
+            public List<KeyValuePair<string, string>> Rows;
+            public string Error;
+            public bool Cancelled;
+            /// <summary>Reading failed without administrator rights; it may work with them.</summary>
+            public bool NeedsAdmin;
+        }
+
+        /// <summary>Reads a disk's health counters, asking for administrator rights only if Windows requires them.</summary>
+        public static Task<HealthResult> ReadHealthAsync(StorageService svc, int disk, bool allowElevation) => Task.Run(() =>
+        {
+            if (allowElevation && !IsAdmin) return ReadHealthElevated(disk);
+            try { return new HealthResult { Rows = svc.GetReliability(disk) }; }
+            catch (Exception ex) when (!IsAdmin)
+            {
+                // Windows often hides the counters (or returns them empty) for normal users.
+                return new HealthResult
+                {
+                    NeedsAdmin = true,
+                    Error = IsAccessDenied(ex)
+                        ? "Windows only shares a drive's health counters with administrators."
+                        : ex.Message + " Windows may show more to an administrator.",
+                };
+            }
+            catch (Exception ex) { return new HealthResult { Error = ex.Message }; }
+        });
+
+        static HealthResult ReadHealthElevated(int disk)
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "QuickDiskManager");
+            Directory.CreateDirectory(dir);
+            string result = Path.Combine(dir, Guid.NewGuid().ToString("N") + ".health");
+            try
+            {
+                var psi = new ProcessStartInfo(ExePath, $"--health {disk} \"{result}\"")
+                {
+                    UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden,
+                };
+                Process proc;
+                try { proc = Process.Start(psi); }
+                catch (Win32Exception ex) when (ex.NativeErrorCode == 1223) { return new HealthResult { Cancelled = true }; }
+                if (proc == null) return new HealthResult { Error = "Couldn't start the administrator helper." };
+                using (proc) proc.WaitForExit();
+
+                var rows = new List<KeyValuePair<string, string>>();
+                foreach (var line in ReadLines(result))
+                {
+                    var parts = line.Split('\t');
+                    if (parts[0] == "ERR") return new HealthResult { Error = OpCodec.Dec(parts.Length > 1 ? parts[1] : "") };
+                    if (parts.Length == 2) rows.Add(new KeyValuePair<string, string>(OpCodec.Dec(parts[0]), OpCodec.Dec(parts[1])));
+                }
+                return rows.Count > 0 ? new HealthResult { Rows = rows } : new HealthResult { Error = "The administrator helper returned nothing." };
+            }
+            finally { TryDelete(result); }
+        }
+
+        /// <summary>Entry point of the elevated copy for "--health disk result".</summary>
+        public static int RunHealthHelper(int disk, string result)
+        {
+            using (var w = new StreamWriter(result, false, new UTF8Encoding(false)))
+            {
+                try
+                {
+                    foreach (var kv in new StorageService().GetReliability(disk))
+                        w.WriteLine(OpCodec.Enc(kv.Key) + "\t" + OpCodec.Enc(kv.Value));
+                    return 0;
+                }
+                catch (Exception ex)
+                {
+                    w.WriteLine("ERR\t" + OpCodec.Enc(ex.Message));
+                    return 1;
+                }
             }
         }
 

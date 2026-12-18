@@ -95,6 +95,7 @@ namespace QuickDiskManager.Storage
                 case "D": return new DeleteOp(d, OpCodec.L(f[2]), OpCodec.Dec(f[3]));
                 case "I": return new InitializeOp(d, f[4]);
                 case "O": return new OnlineOp(d, f[4] == "1");
+                case "X": return new CleanOp(d, OpCodec.Dec(f[3]));
                 default: throw new FormatException("Unknown operation: " + f[0]);
             }
         }
@@ -293,6 +294,27 @@ namespace QuickDiskManager.Storage
 
         public override void Execute(StorageService svc, ExecContext ctx) => svc.Initialize(DiskNumber, Style);
         public override string Encode() => $"{Head("I")}|{Style}";
+    }
+
+    /// <summary>Removes every partition and leaves the disk uninitialized.</summary>
+    public sealed class CleanOp : PendingOp
+    {
+        public CleanOp(int disk, string target) : base(disk, 0, target) { }
+
+        public override string Description => $"Clean {Target}: remove every partition";
+        public override bool Destructive => true;
+
+        public override void Apply(DiskInfo disk)
+        {
+            if (disk.IsBoot || disk.IsSystem) throw new InvalidOperationException("The Windows disk can't be cleaned.");
+            disk.Style = "RAW";
+            disk.Segments.Clear();
+            disk.LockReason = null;   // a cleaned dynamic or unreadable disk is an ordinary blank disk
+            disk.Normalize();
+        }
+
+        public override void Execute(StorageService svc, ExecContext ctx) => svc.Clean(DiskNumber);
+        public override string Encode() => Head("X");
     }
 
     /// <summary>Online/offline. Not queued: it runs straight away, but through the same elevated path.</summary>

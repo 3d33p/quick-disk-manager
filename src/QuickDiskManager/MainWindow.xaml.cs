@@ -12,8 +12,10 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Shapes;
+using System.Windows.Threading;
 using QuickDiskManager.Storage;
 using QuickDiskManager.UI;
 
@@ -27,6 +29,9 @@ namespace QuickDiskManager
         List<DiskInfo> _preview = new List<DiskInfo>();
         bool _busy;
         bool _rebinding;
+        ContextMenu _partMenu;
+        ContextMenu _diskMenu;
+        readonly DispatcherTimer _autoRefresh = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
 
         static readonly string[] FileSystems = { "NTFS", "exFAT", "FAT32", "ReFS" };
         const string NoFormat = "(don't format)";
@@ -50,11 +55,150 @@ namespace QuickDiskManager
             _ops.CollectionChanged += (s, e) => UpdatePendingPanel();
             UpdatePendingPanel();
 
+            BuildMenus();
+            PartGrid.PreviewMouseRightButtonDown += (s, e) => SelectRowUnderMouse(PartGrid, e);
+            DiskGrid.PreviewMouseRightButtonDown += (s, e) => SelectRowUnderMouse(DiskGrid, e);
+            DiskGrid.MouseDoubleClick += (s, e) => { if (BtnDetails.IsEnabled) Details_Click(s, e); };
+
+            // Refresh by itself when drives are plugged in, removed, or mounted.
+            _autoRefresh.Tick += async (s, e) => await AutoRefreshAsync();
+            SourceInitialized += (s, e) => HwndSource.FromHwnd(new WindowInteropHelper(this).Handle)?.AddHook(WndProc);
+
             Loaded += async (s, e) => await ReloadAsync("Reading disks...");
-            PreviewKeyDown += async (s, e) =>
+            PreviewKeyDown += OnShortcut;
+        }
+
+        // ------------------------------------------------------------------ shortcuts & menus
+
+        static void Fire(Button b, RoutedEventHandler handler)
+        {
+            if (b.IsEnabled) handler(b, new RoutedEventArgs());
+        }
+
+        void OnShortcut(object sender, KeyEventArgs e)
+        {
+            bool ctrl = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
+            switch (e.Key)
             {
-                if (e.Key == Key.F5 && !_busy) { e.Handled = true; await ReloadAsync("Reading disks..."); }
-            };
+                case Key.F5: if (!_busy) _ = ReloadAsync("Reading disks..."); break;
+                case Key.F2: Fire(BtnLabel, Label_Click); break;
+                case Key.Delete: Fire(BtnDelete, Delete_Click); break;
+                case Key.Enter when ctrl: Fire(BtnApply, Apply_Click); break;
+                case Key.Enter: Fire(BtnOpen, Open_Click); break;
+                case Key.S when ctrl: Fire(BtnApply, Apply_Click); break;
+                case Key.Z when ctrl: Fire(BtnUndo, Undo_Click); break;
+                case Key.N when ctrl: Fire(BtnNew, New_Click); break;
+                case Key.I when ctrl: Fire(BtnDetails, Details_Click); break;
+                default: return;
+            }
+            e.Handled = true;
+        }
+
+        static MenuItem Item(string header, string gesture, Button mirror, RoutedEventHandler handler)
+        {
+            var mi = new MenuItem { Header = header, InputGestureText = gesture ?? "", Tag = mirror };
+            mi.Click += handler;
+            return mi;
+        }
+
+        void BuildMenus()
+        {
+            _partMenu = new ContextMenu();
+            foreach (var item in new object[]
+            {
+                Item("Open", "Enter", BtnOpen, Open_Click),
+                new Separator(),
+                Item("Change letter...", null, BtnLetter, Letter_Click),
+                Item("Remove letter", null, BtnNoLetter, NoLetter_Click),
+                Item("Rename...", "F2", BtnLabel, Label_Click),
+                Item("Shrink / Extend...", null, BtnResize, Resize_Click),
+                Item("Format...", null, BtnFormat, Format_Click),
+                new Separator(),
+                Item("New partition...", "Ctrl+N", BtnNew, New_Click),
+                Item("Delete partition", "Del", BtnDelete, Delete_Click),
+            }) _partMenu.Items.Add(item);
+            _partMenu.Opened += (s, e) => SyncMenu(_partMenu);
+            PartGrid.ContextMenu = _partMenu;
+
+            _diskMenu = new ContextMenu();
+            foreach (var item in new object[]
+            {
+                Item("Details & health", "Ctrl+I", BtnDetails, Details_Click),
+                new Separator(),
+                Item("Initialize disk...", null, BtnInit, Init_Click),
+                Item("Clean disk...", null, BtnClean, Clean_Click),
+                Item("Take offline", null, BtnOnline, Online_Click),
+                new Separator(),
+                Item("Refresh", "F5", BtnRefresh, Refresh_Click),
+            }) _diskMenu.Items.Add(item);
+            _diskMenu.Opened += (s, e) => SyncMenu(_diskMenu);
+            DiskGrid.ContextMenu = _diskMenu;
+        }
+
+        /// <summary>Menu items mirror their buttons: same enabled state, same label.</summary>
+        static void SyncMenu(ContextMenu menu)
+        {
+            foreach (var mi in menu.Items.OfType<MenuItem>())
+            {
+                if (mi.Tag is Button b)
+                {
+                    mi.IsEnabled = b.IsEnabled;
+                    if (b.Name == "BtnOnline") mi.Header = b.Content;
+                }
+            }
+        }
+
+        /// <summary>Right-clicking a row selects it first, so the menu acts on what's under the mouse.</summary>
+        static void SelectRowUnderMouse(DataGrid grid, MouseButtonEventArgs e)
+        {
+            var dep = e.OriginalSource as DependencyObject;
+            while (dep != null && !(dep is DataGridRow))
+                dep = dep is Visual || dep is System.Windows.Media.Media3D.Visual3D ? VisualTreeHelper.GetParent(dep) : LogicalTreeHelper.GetParent(dep);
+            if (dep is DataGridRow row) grid.SelectedItem = row.Item;
+        }
+
+        // ------------------------------------------------------------------ auto refresh
+
+        const int WM_DEVICECHANGE = 0x0219;
+        const int DBT_DEVNODES_CHANGED = 0x0007;
+        const int DBT_DEVICEARRIVAL = 0x8000;
+        const int DBT_DEVICEREMOVECOMPLETE = 0x8004;
+
+        IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+        {
+            if (msg == WM_DEVICECHANGE)
+            {
+                int ev = wParam.ToInt32();
+                if (ev == DBT_DEVICEARRIVAL || ev == DBT_DEVICEREMOVECOMPLETE || ev == DBT_DEVNODES_CHANGED)
+                {
+                    _autoRefresh.Stop();   // debounce: one refresh after things settle
+                    _autoRefresh.Start();
+                }
+            }
+            return IntPtr.Zero;
+        }
+
+        static string Signature(IEnumerable<DiskInfo> disks) => string.Join(";", disks.Select(d =>
+            $"{d.Number}|{d.Model}|{d.Size}|{d.Style}|{d.IsOffline}|{d.IsReadOnly}|" +
+            string.Join(",", d.Segments.Select(s => $"{s.Offset}:{s.Size}:{s.Letter}:{s.Label}:{s.FileSystem}"))));
+
+        async Task AutoRefreshAsync()
+        {
+            _autoRefresh.Stop();
+            // Never disturb an action in progress or an open dialog; try again shortly.
+            if (_busy || OwnedWindows.Count > 0 || (_partMenu?.IsOpen ?? false) || (_diskMenu?.IsOpen ?? false))
+            {
+                _autoRefresh.Start();
+                return;
+            }
+            List<DiskInfo> fresh;
+            try { fresh = await Task.Run(() => _svc.ReadAll()); }
+            catch { return; }
+            if (_busy || OwnedWindows.Count > 0) { _autoRefresh.Start(); return; }
+            if (Signature(fresh) == Signature(_real)) return;
+            _real = fresh;
+            RebuildPreview();
+            SetStatus($"Drives changed - list updated at {DateTime.Now:HH:mm:ss}.");
         }
 
         DiskInfo SelDisk => DiskGrid.SelectedItem as DiskInfo;
@@ -86,7 +230,7 @@ namespace QuickDiskManager
             catch (Exception ex)
             {
                 SetBusy(false, "Could not read disks: " + ex.Message);
-                if (!Elevation.IsAdmin && IsAccessDenied(ex) &&
+                if (!Elevation.IsAdmin && Elevation.IsAccessDenied(ex) &&
                     Dialogs.Confirm(this, "Administrator rights needed",
                         "Windows only lets administrators read disk details on this PC.\n\nRestart Quick Disk Manager as administrator? " +
                         "(While it runs as administrator, other apps' hotkeys like Print Screen tools don't work when it has focus.)",
@@ -274,6 +418,14 @@ namespace QuickDiskManager
                 if (seg.PendingNote.Length > 0) tip += "\nPending: " + seg.PendingNote;
                 cell.ToolTip = tip;
                 cell.MouseLeftButtonUp += (s, e) => PartGrid.SelectedItem = ((FrameworkElement)s).Tag;
+                cell.MouseRightButtonUp += (s, e) =>
+                {
+                    PartGrid.SelectedItem = ((FrameworkElement)s).Tag;
+                    _partMenu.PlacementTarget = (UIElement)s;
+                    _partMenu.Placement = System.Windows.Controls.Primitives.PlacementMode.MousePoint;
+                    _partMenu.IsOpen = true;
+                    e.Handled = true;
+                };
 
                 Grid.SetColumn(cell, col++);
                 MapGrid.Children.Add(cell);
@@ -303,7 +455,9 @@ namespace QuickDiskManager
             BtnFormat.IsEnabled = data && !p.IsProtected;
             BtnNew.IsEnabled = editable && p != null && p.IsFree && d.Style != "RAW";
             BtnDelete.IsEnabled = part && !p.IsProtected;
-            BtnInit.IsEnabled = ok && d.Style == "RAW" && !d.HasPending && !d.IsOffline;
+            BtnInit.IsEnabled = ok && d.Style == "RAW" && !d.IsOffline;
+            BtnClean.IsEnabled = ok && d.Style != "RAW" && !d.IsBoot && !d.IsSystem && !d.IsOffline && !d.IsReadOnly;
+            BtnDetails.IsEnabled = d != null;
             BtnOnline.IsEnabled = ok && !d.IsBoot && !d.IsSystem && !d.HasPending;
             BtnOnline.Content = d != null && d.IsOffline ? "Bring online" : "Take offline";
         }
@@ -576,6 +730,34 @@ namespace QuickDiskManager
             Queue(new DeleteOp(p.DiskNumber, p.Offset, Describe(p)));
         }
 
+        void Clean_Click(object sender, RoutedEventArgs e)
+        {
+            var d = SelDisk;
+            var named = d.Segments.Where(s => !s.IsFree).Select(s => "• " + Describe(s)).ToList();
+            string list = named.Count == 0 ? "" : "\n\nThese partitions will be removed:\n" + string.Join("\n", named);
+            const string Gpt = "Initialize as GPT, ready for new partitions";
+            const string Mbr = "Initialize as MBR";
+            const string Raw = "Leave it uninitialized";
+            var r = Dialogs.Form(this, "Clean disk",
+                $"This removes EVERY partition on disk {d.Number} ({d.Model}, {d.SizeText}) and all the data on them once you apply the changes.{list}",
+                new[]
+                {
+                    new Field { Name = "After", Label = "Afterwards", Kind = FieldKind.Combo, Items = new[] { Gpt, Mbr, Raw }, Default = Gpt },
+                }, "Queue clean", danger: true);
+            if (r == null) return;
+            string target = $"disk {d.Number} ({d.Model})";
+            Queue(new CleanOp(d.Number, target));
+            string after = (string)r["After"];
+            if (after != Raw) Queue(new InitializeOp(d.Number, after == Mbr ? "MBR" : "GPT"));
+        }
+
+        void Details_Click(object sender, RoutedEventArgs e)
+        {
+            var d = SelDisk;
+            if (d == null) return;
+            Dialogs.DiskDetails(this, _svc, d.Number, $"Disk {d.Number}  -  {d.Model}");
+        }
+
         void Init_Click(object sender, RoutedEventArgs e)
         {
             var d = SelDisk;
@@ -620,11 +802,6 @@ namespace QuickDiskManager
         static bool IsNtfs(Segment p) => string.Equals(p.FileSystem, "NTFS", StringComparison.OrdinalIgnoreCase);
         static bool IsRefs(Segment p) => string.Equals(p.FileSystem, "ReFS", StringComparison.OrdinalIgnoreCase);
         static bool CanResize(Segment p) => IsNtfs(p) || IsRefs(p);
-
-        static bool IsAccessDenied(Exception ex) =>
-            ex is UnauthorizedAccessException ||
-            (ex is ManagementException me && me.ErrorCode == ManagementStatus.AccessDenied) ||
-            ex.Message.IndexOf("denied", StringComparison.OrdinalIgnoreCase) >= 0;
 
         static string Describe(Segment p)
         {

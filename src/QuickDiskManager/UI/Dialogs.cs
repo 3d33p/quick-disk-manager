@@ -174,6 +174,145 @@ namespace QuickDiskManager.UI
         public static void Info(Window owner, string title, string text, bool danger = false)
             => Form(owner, title, text, null, "OK", danger, cancelText: null);
 
+        // ------------------------------------------------------------------ disk details & health
+
+        static TextBlock SectionHeader(string text)
+        {
+            var t = new TextBlock { Text = text, FontSize = 15, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 4, 0, 8) };
+            return t;
+        }
+
+        static Grid RowsGrid(IEnumerable<KeyValuePair<string, string>> rows)
+        {
+            var g = new Grid { Margin = new Thickness(0, 0, 0, 16) };
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(160) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            int i = 0;
+            foreach (var kv in rows)
+            {
+                g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                var k = new TextBlock { Text = kv.Key, Margin = new Thickness(0, 3, 12, 3) };
+                k.SetResourceReference(TextBlock.ForegroundProperty, "SubText");
+                var v = new TextBox
+                {
+                    Text = kv.Value, IsReadOnly = true, BorderThickness = new Thickness(0), Background = System.Windows.Media.Brushes.Transparent,
+                    Padding = new Thickness(0), Margin = new Thickness(0, 3, 0, 3), TextWrapping = TextWrapping.Wrap,
+                };
+                v.SetResourceReference(Control.ForegroundProperty, "Text");
+                v.Template = PlainTextBoxTemplate;
+                Grid.SetRow(k, i); Grid.SetRow(v, i); Grid.SetColumn(v, 1);
+                g.Children.Add(k); g.Children.Add(v);
+                i++;
+            }
+            return g;
+        }
+
+        // A read-only, selectable text box without the input-field look.
+        static readonly ControlTemplate PlainTextBoxTemplate = BuildPlainTemplate();
+        static ControlTemplate BuildPlainTemplate()
+        {
+            var t = new ControlTemplate(typeof(TextBox));
+            var host = new FrameworkElementFactory(typeof(ScrollViewer)) { Name = "PART_ContentHost" };
+            t.VisualTree = host;
+            return t;
+        }
+
+        static string ToText(string title, List<KeyValuePair<string, string>> a, string bTitle, List<KeyValuePair<string, string>> b)
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine(title).AppendLine();
+            foreach (var kv in a) sb.AppendLine($"{kv.Key}: {kv.Value}");
+            if (b != null && b.Count > 0)
+            {
+                sb.AppendLine().AppendLine(bTitle);
+                foreach (var kv in b) sb.AppendLine($"{kv.Key}: {kv.Value}");
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>Shows identity and health details for a disk. Health counters load in the background.</summary>
+        public static void DiskDetails(Window owner, StorageService svc, int disk, string title)
+        {
+            var w = NewWindow(owner, title);
+            w.SizeToContent = SizeToContent.Height;
+            w.Width = 560;
+            w.MaxHeight = 820;
+
+            var root = new DockPanel { Margin = new Thickness(22) };
+            var body = new StackPanel();
+            var scroll = new ScrollViewer { Content = body, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+
+            List<KeyValuePair<string, string>> info;
+            try { info = svc.GetDiskDetails(disk); }
+            catch (Exception ex) { info = new List<KeyValuePair<string, string>> { new KeyValuePair<string, string>("Error", ex.Message) }; }
+            List<KeyValuePair<string, string>> health = null;
+
+            body.Children.Add(SectionHeader("Disk"));
+            body.Children.Add(RowsGrid(info));
+            body.Children.Add(SectionHeader("Health"));
+            var healthHost = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
+            body.Children.Add(healthHost);
+
+            var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 14, 0, 0) };
+            var copy = new Button { Content = "Copy", MinWidth = 96, Margin = new Thickness(0, 0, 8, 0) };
+            copy.Click += (s, e) =>
+            {
+                try { Clipboard.SetText(ToText(title, info, "Health", health)); copy.Content = "Copied"; } catch { }
+            };
+            var close = new Button { Content = "Close", MinWidth = 96, IsCancel = true, IsDefault = true, Margin = new Thickness(0) };
+            close.SetResourceReference(FrameworkElement.StyleProperty, "AccentButton");
+            close.Click += (s, e) => w.Close();
+            buttons.Children.Add(copy);
+            buttons.Children.Add(close);
+            DockPanel.SetDock(buttons, Dock.Bottom);
+            root.Children.Add(buttons);
+            root.Children.Add(scroll);
+            w.Content = root;
+
+            Action<string, bool> message = (text, error) =>
+            {
+                healthHost.Children.Clear();
+                var t = Text(text, 500);
+                t.Margin = new Thickness(0, 0, 0, 8);
+                t.SetResourceReference(TextBlock.ForegroundProperty, error ? "Danger" : "SubText");
+                healthHost.Children.Add(t);
+            };
+
+            Func<bool, System.Threading.Tasks.Task> load = null;
+            load = async allowElevation =>
+            {
+                message(allowElevation ? "Waiting for administrator permission..." : "Reading health counters...", false);
+                var res = await Elevation.ReadHealthAsync(svc, disk, allowElevation);
+                if (res.Rows != null)
+                {
+                    health = res.Rows;
+                    healthHost.Children.Clear();
+                    healthHost.Children.Add(RowsGrid(res.Rows));
+                    var note = Text("Reported by the drive itself. Not every drive reports every value.", 500);
+                    note.FontSize = 11.5;
+                    note.SetResourceReference(TextBlock.ForegroundProperty, "SubText");
+                    healthHost.Children.Add(note);
+                }
+                else if (res.NeedsAdmin)
+                {
+                    message(res.Error, false);
+                    var b = new Button { Content = "Show health (asks for administrator rights)", HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0) };
+                    b.Click += async (s, e) => await load(true);
+                    healthHost.Children.Add(b);
+                }
+                else if (res.Cancelled)
+                {
+                    message("Administrator permission was declined, so health counters can't be shown.", false);
+                }
+                else
+                {
+                    message(res.Error, true);
+                }
+            };
+            w.Loaded += async (s, e) => await load(false);
+            w.ShowDialog();
+        }
+
         /// <summary>Parses "500", "1.5" etc. in the given unit. Returns null if invalid.</summary>
         public static long? ParseSize(string text, string unit)
         {
