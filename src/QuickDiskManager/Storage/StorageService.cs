@@ -1,7 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using System.Management;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 
@@ -615,6 +619,163 @@ namespace QuickDiskManager.Storage
 
             if (rows.Count == 0) throw new StorageException("This drive reports no health counters to Windows.");
             return rows;
+        }
+
+        // ------------------------------------------------------------------ eject
+
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+        static extern int CM_Locate_DevNodeW(out uint devInst, string deviceId, int flags);
+        [DllImport("cfgmgr32.dll")]
+        static extern int CM_Get_Parent(out uint parent, uint devInst, int flags);
+        [DllImport("cfgmgr32.dll")]
+        static extern int CM_Get_DevNode_Status(out uint status, out uint problem, uint devInst, int flags);
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+        static extern int CM_Request_Device_EjectW(uint devInst, out int vetoType, StringBuilder vetoName, int nameLength, int flags);
+        const uint DN_REMOVABLE = 0x00004000;
+
+        /// <summary>Safely removes a USB drive or card, like "Eject" in File Explorer.</summary>
+        public void Eject(int disk)
+        {
+            var cim = Connect(CimV2Ns);
+            var drive = Query(cim, $"SELECT * FROM Win32_DiskDrive WHERE Index = {disk}").FirstOrDefault();
+            if (drive == null) throw new StorageException($"Disk {disk} was not found.");
+            string pnp = S(drive["PNPDeviceID"]);
+            if (CM_Locate_DevNodeW(out uint node, pnp, 0) != 0) throw new StorageException("Windows couldn't find the device to eject.");
+
+            // Walk up from the disk to the device that can actually be removed (the USB stick or card reader).
+            uint target = node;
+            for (int i = 0; i < 5; i++)
+            {
+                if (CM_Get_DevNode_Status(out uint status, out _, target, 0) == 0 && (status & DN_REMOVABLE) != 0) break;
+                if (CM_Get_Parent(out uint parent, target, 0) != 0) break;
+                target = parent;
+            }
+
+            var vetoName = new StringBuilder(260);
+            int result = CM_Request_Device_EjectW(target, out int veto, vetoName, vetoName.Capacity, 0);
+            if (result == 0 && veto == 0) return;
+            string who = vetoName.Length > 0 ? $" ({vetoName})" : "";
+            switch (veto)
+            {
+                case 2: case 3: case 4: case 5:
+                    throw new StorageException($"Windows couldn't eject it because a program or service is still using it{who}. Close anything that has files open on the drive and try again.");
+                case 12:
+                    throw new StorageException("Windows needs administrator rights to eject this device.");
+                default:
+                    throw new StorageException($"Windows refused to eject the device (reason {veto}{who}, code {result}).");
+            }
+        }
+
+        // ------------------------------------------------------------------ convert MBR <-> GPT
+
+        /// <summary>Converts an empty disk (nothing on it but a Reserved partition) to another partition style.</summary>
+        public void ConvertStyle(int disk, string style)
+        {
+            int want = style == "MBR" ? 1 : 2;
+            var scope = Connect(StorageNs);
+            var d = FindDisk(scope, disk);
+            if (I(d["PartitionStyle"]) == want) return;
+            if (B(d["IsBoot"]) || B(d["IsSystem"])) throw new StorageException("The Windows disk can't be converted.");
+
+            var leftovers = Query(scope, $"SELECT * FROM MSFT_Partition WHERE DiskNumber = {disk}")
+                .Where(p => NormGuid(S(p["GptType"])) != GptMsr).ToList();
+            if (leftovers.Count > 0) throw new StorageException("Convert failed: the disk isn't empty. Delete its partitions first.");
+
+            // Remove the partition table (and the Reserved partition), then initialize in the new style.
+            try { Invoke(d, "Clear", "Clear disk", p => { p["RemoveData"] = true; p["RemoveOEM"] = true; p["ZeroOutEntireDisk"] = false; }); }
+            catch (StorageException) { /* nothing to clear - fine */ }
+
+            d = FindDisk(scope, disk);
+            int now = I(d["PartitionStyle"]);
+            if (now == 0)
+            {
+                Invoke(d, "Initialize", "Initialize disk", p => p["PartitionStyle"] = (ushort)want);
+                return;
+            }
+            if (now == want) return;
+
+            // Windows kept the old table (common on USB drives). diskpart can convert an empty disk in place.
+            RunDiskpart($"select disk {disk}\r\nclean\r\nconvert {style.ToLowerInvariant()}\r\n");
+            d = FindDisk(scope, disk);
+            if (I(d["PartitionStyle"]) != want)
+                throw new StorageException($"Convert failed: Windows still reports the disk as {(I(d["PartitionStyle"]) == 1 ? "MBR" : "GPT")}.");
+        }
+
+        static void RunDiskpart(string script)
+        {
+            string exe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                !Environment.Is64BitProcess && Environment.Is64BitOperatingSystem ? "Sysnative" : "System32", "diskpart.exe");
+            string file = Path.Combine(Path.GetTempPath(), "qdm-" + Guid.NewGuid().ToString("N") + ".txt");
+            File.WriteAllText(file, script, Encoding.ASCII);
+            try
+            {
+                var psi = new ProcessStartInfo(exe, $"/s \"{file}\"")
+                {
+                    UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+                };
+                using (var p = Process.Start(psi))
+                {
+                    string output = p.StandardOutput.ReadToEnd();
+                    if (!p.WaitForExit(10 * 60 * 1000)) { try { p.Kill(); } catch { } throw new StorageException("diskpart didn't finish within 10 minutes."); }
+                    if (p.ExitCode != 0)
+                    {
+                        var last = output.Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).Reverse().Take(2).Reverse();
+                        throw new StorageException("diskpart couldn't convert the disk: " + string.Join(" ", last));
+                    }
+                }
+            }
+            finally { try { File.Delete(file); } catch { } }
+        }
+
+        // ------------------------------------------------------------------ check & optimize
+
+        static string VolumeName(ManagementObject vol)
+        {
+            var letter = Letter(vol["DriveLetter"]);
+            string label = S(vol["FileSystemLabel"]);
+            string name = string.Join(" ", new[] { letter.HasValue ? letter + ":" : "", label }.Where(x => x.Length > 0));
+            return name.Length > 0 ? name : "The volume";
+        }
+
+        /// <summary>Read-only error scan, like "chkdsk /scan". Returns a plain-language result.</summary>
+        public string CheckVolume(int disk, long offset)
+        {
+            var scope = Connect(StorageNs);
+            var vol = FindVolume(scope, disk, offset);
+            string name = VolumeName(vol);
+            var o = Invoke(vol, "Repair", "Error scan", p =>
+            {
+                p["Scan"] = true;
+                p["OfflineScanAndFix"] = false;
+                p["SpotFix"] = false;
+            });
+            uint output = o?["Output"] == null ? 0u : Convert.ToUInt32(o["Output"]);
+            string health = HealthText(FindVolume(scope, disk, offset)["HealthStatus"]);
+            if (output == 0)
+                return $"{name}: no errors found." + (health.Length > 0 && health != "Healthy" ? $" Windows still reports its health as {health}." : "");
+            var letter = Letter(vol["DriveLetter"]);
+            return $"{name}: Windows found problems (scan result {output}, health: {health}). Fixing them takes the volume offline briefly. " +
+                   (letter.HasValue ? $"Run \"chkdsk {letter}: /f\" in an administrator terminal" : "Run chkdsk with /f on it") +
+                   " when nothing is using the drive.";
+        }
+
+        /// <summary>TRIM for SSDs, defragment for hard disks. Returns what was done.</summary>
+        public string OptimizeVolume(int disk, long offset)
+        {
+            var scope = Connect(StorageNs);
+            var vol = FindVolume(scope, disk, offset);
+            string name = VolumeName(vol);
+            var pd = FindPhysicalDisk(scope, disk);
+            int media = pd == null ? 0 : I(pd["MediaType"]);
+            Invoke(vol, "Optimize", "Optimize", p =>
+            {
+                if (media == 4) p["ReTrim"] = true;        // SSD
+                else if (media == 3) p["Defrag"] = true;   // HDD
+                // otherwise let Windows choose what suits the drive
+            });
+            return media == 4 ? $"{name}: TRIM sent, so the SSD knows which space is free."
+                 : media == 3 ? $"{name}: defragmented."
+                 : $"{name}: optimized.";
         }
 
         public void SetOnline(int disk, bool online)

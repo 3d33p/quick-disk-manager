@@ -28,7 +28,9 @@ namespace QuickDiskManager
         List<DiskInfo> _real = new List<DiskInfo>();
         List<DiskInfo> _preview = new List<DiskInfo>();
         bool _busy;
+        int _maintenance;      // error scans / optimizations running in the background
         bool _rebinding;
+        UpdateInfo _update;
         ContextMenu _partMenu;
         ContextMenu _diskMenu;
         readonly DispatcherTimer _autoRefresh = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
@@ -64,7 +66,17 @@ namespace QuickDiskManager
             _autoRefresh.Tick += async (s, e) => await AutoRefreshAsync();
             SourceInitialized += (s, e) => HwndSource.FromHwnd(new WindowInteropHelper(this).Handle)?.AddHook(WndProc);
 
-            Loaded += async (s, e) => await ReloadAsync("Reading disks...");
+            Loaded += async (s, e) =>
+            {
+                await ReloadAsync("Reading disks...");
+                _update = await UpdateChecker.CheckAsync();
+                if (_update != null)
+                {
+                    UpdateText.Text = $"{_update.Tag} available";
+                    UpdateLink.ToolTip = $"You have {UpdateChecker.CurrentVersion}. Open the release page to download {_update.Tag}.";
+                    UpdateLink.Visibility = Visibility.Visible;
+                }
+            };
             PreviewKeyDown += OnShortcut;
         }
 
@@ -113,6 +125,8 @@ namespace QuickDiskManager
                 Item("Rename...", "F2", BtnLabel, Label_Click),
                 Item("Shrink / Extend...", null, BtnResize, Resize_Click),
                 Item("Format...", null, BtnFormat, Format_Click),
+                Item("Check for errors", null, BtnCheck, Check_Click),
+                Item("Optimize", null, BtnOptimize, Optimize_Click),
                 new Separator(),
                 Item("New partition...", "Ctrl+N", BtnNew, New_Click),
                 Item("Delete partition", "Del", BtnDelete, Delete_Click),
@@ -127,6 +141,8 @@ namespace QuickDiskManager
                 new Separator(),
                 Item("Initialize disk...", null, BtnInit, Init_Click),
                 Item("Clean disk...", null, BtnClean, Clean_Click),
+                Item("Convert...", null, BtnConvert, Convert_Click),
+                Item("Eject", null, BtnEject, Eject_Click),
                 Item("Take offline", null, BtnOnline, Online_Click),
                 new Separator(),
                 Item("Refresh", "F5", BtnRefresh, Refresh_Click),
@@ -143,7 +159,7 @@ namespace QuickDiskManager
                 if (mi.Tag is Button b)
                 {
                     mi.IsEnabled = b.IsEnabled;
-                    if (b.Name == "BtnOnline") mi.Header = b.Content;
+                    if (b.Name == "BtnOnline" || b.Name == "BtnConvert") mi.Header = b.Content;
                 }
             }
         }
@@ -186,7 +202,7 @@ namespace QuickDiskManager
         {
             _autoRefresh.Stop();
             // Never disturb an action in progress or an open dialog; try again shortly.
-            if (_busy || OwnedWindows.Count > 0 || (_partMenu?.IsOpen ?? false) || (_diskMenu?.IsOpen ?? false))
+            if (_busy || _maintenance > 0 || OwnedWindows.Count > 0 || (_partMenu?.IsOpen ?? false) || (_diskMenu?.IsOpen ?? false))
             {
                 _autoRefresh.Start();
                 return;
@@ -194,7 +210,7 @@ namespace QuickDiskManager
             List<DiskInfo> fresh;
             try { fresh = await Task.Run(() => _svc.ReadAll()); }
             catch { return; }
-            if (_busy || OwnedWindows.Count > 0) { _autoRefresh.Start(); return; }
+            if (_busy || _maintenance > 0 || OwnedWindows.Count > 0) { _autoRefresh.Start(); return; }
             if (Signature(fresh) == Signature(_real)) return;
             _real = fresh;
             RebuildPreview();
@@ -211,7 +227,7 @@ namespace QuickDiskManager
         void SetBusy(bool busy, string text = null)
         {
             _busy = busy;
-            Busy.Visibility = busy ? Visibility.Visible : Visibility.Hidden;
+            Busy.Visibility = busy || _maintenance > 0 ? Visibility.Visible : Visibility.Hidden;
             if (text != null) SetStatus(text);
             UpdateButtons();
             UpdatePendingPanel();
@@ -441,13 +457,13 @@ namespace QuickDiskManager
         {
             var d = SelDisk;
             var p = SelSeg;
-            bool ok = !_busy && d != null;
+            bool ok = !_busy && _maintenance == 0 && d != null;
             bool editable = ok && !d.IsLocked;
             bool part = editable && p != null && !p.IsFree;
             bool data = part && p.Kind == SegmentKind.Data;
 
-            BtnRefresh.IsEnabled = !_busy;
-            BtnOpen.IsEnabled = ok && p != null && p.Letter.HasValue && !p.IsPendingNew && p.HasFileSystem && string.IsNullOrEmpty(p.PendingNote);
+            BtnRefresh.IsEnabled = !_busy && _maintenance == 0;
+            BtnOpen.IsEnabled = !_busy && d != null && p != null && p.Letter.HasValue && !p.IsPendingNew && p.HasFileSystem && string.IsNullOrEmpty(p.PendingNote);
             BtnLetter.IsEnabled = data;
             BtnNoLetter.IsEnabled = data && p.Letter.HasValue && !p.IsProtected;
             BtnLabel.IsEnabled = data && p.HasFileSystem;
@@ -456,12 +472,23 @@ namespace QuickDiskManager
                 ? $"Windows can only shrink or extend NTFS volumes (ReFS can only be extended). This one is {(p.HasFileSystem ? p.FileSystem : "not formatted")}."
                 : null;
             BtnFormat.IsEnabled = data && !p.IsProtected;
+            bool onDisk = data && !p.IsPendingNew && p.HasFileSystem && string.IsNullOrEmpty(p.PendingNote) && p.VolumePath != null;
+            BtnCheck.IsEnabled = onDisk;
+            BtnOptimize.IsEnabled = onDisk;
             BtnNew.IsEnabled = editable && p != null && p.IsFree && d.Style != "RAW";
             BtnDelete.IsEnabled = part && !p.IsProtected && !(p.IsPendingNew && p.Kind == SegmentKind.Reserved);
             BtnInit.IsEnabled = ok && d.Style == "RAW" && !d.IsOffline;
             BtnClean.IsEnabled = ok && d.Style != "RAW" && d.Segments.Any(s => !s.IsFree)
                                  && !d.IsBoot && !d.IsSystem && !d.IsOffline && !d.IsReadOnly;
             BtnDetails.IsEnabled = d != null;
+            bool emptyDisk = d != null && d.Segments.All(s => s.IsFree || s.Kind == SegmentKind.Reserved);
+            BtnConvert.Content = d != null && d.Style == "MBR" ? "Convert to GPT" : "Convert to MBR";
+            BtnConvert.IsEnabled = editable && (d.Style == "GPT" || d.Style == "MBR") && emptyDisk && !d.IsBoot && !d.IsSystem;
+            BtnConvert.ToolTip = d != null && (d.Style == "GPT" || d.Style == "MBR") && !emptyDisk
+                ? "Only empty disks can be converted. Delete or clean the partitions first."
+                : "Switch an empty disk between GPT and MBR";
+            BtnEject.IsEnabled = ok && d.IsRemovable && !d.HasPending;
+            BtnEject.Visibility = d != null && d.IsRemovable ? Visibility.Visible : Visibility.Collapsed;
             BtnOnline.IsEnabled = ok && !d.IsBoot && !d.IsSystem && !d.HasPending;
             BtnOnline.Content = d != null && d.IsOffline ? "Bring online" : "Take offline";
         }
@@ -471,7 +498,7 @@ namespace QuickDiskManager
             bool any = _ops.Count > 0;
             PendingEmpty.Visibility = any ? Visibility.Collapsed : Visibility.Visible;
             PendingTitle.Text = any ? $"Pending changes ({_ops.Count})" : "Pending changes";
-            BtnApply.IsEnabled = any && !_busy;
+            BtnApply.IsEnabled = any && !_busy && _maintenance == 0;
             BtnUndo.IsEnabled = any && !_busy;
             BtnDiscard.IsEnabled = any && !_busy;
         }
@@ -753,6 +780,76 @@ namespace QuickDiskManager
             Queue(new CleanOp(d.Number, target));
             string after = (string)r["After"];
             if (after != Raw) Queue(new InitializeOp(d.Number, after == Mbr ? "MBR" : "GPT"));
+        }
+
+        void Convert_Click(object sender, RoutedEventArgs e)
+        {
+            var d = SelDisk;
+            string to = d.Style == "MBR" ? "GPT" : "MBR";
+            string why = to == "MBR"
+                ? "MBR is only needed for very old PCs or devices that can't read GPT. It allows at most 4 primary partitions and 2 TB."
+                : "GPT is the modern standard: no 2 TB limit and up to 128 partitions.";
+            if (!Dialogs.Confirm(this, "Convert disk", $"Convert disk {d.Number} ({d.Model}) from {d.Style} to {to}?\n\n{why}", "Queue")) return;
+            Queue(new ConvertOp(d.Number, $"disk {d.Number} ({d.Model})", to));
+        }
+
+        async void Eject_Click(object sender, RoutedEventArgs e)
+        {
+            var d = SelDisk;
+            if (d == null) return;
+            SetBusy(true, $"Ejecting disk {d.Number}...");
+            string error = null;
+            try { await Task.Run(() => _svc.Eject(d.Number)); }
+            catch (Exception ex) { error = ex.Message; }
+            SetBusy(false);
+            if (error != null)
+            {
+                SetStatus("Eject failed.");
+                Dialogs.Info(this, "Eject", error, danger: true);
+                return;
+            }
+            await ReloadAsync("Refreshing...", $"{d.Model} was ejected. It's safe to unplug.");
+        }
+
+        void Check_Click(object sender, RoutedEventArgs e)
+        {
+            var p = SelSeg;
+            RunMaintenance(new CheckOp(p.DiskNumber, p.Offset, Describe(p)), "Error scan", $"Scanning {p.DisplayName} for errors...");
+        }
+
+        void Optimize_Click(object sender, RoutedEventArgs e)
+        {
+            var p = SelSeg;
+            RunMaintenance(new OptimizeOp(p.DiskNumber, p.Offset, Describe(p)), "Optimize",
+                $"Optimizing {p.DisplayName}... On a hard disk this can take a long time; you can keep browsing meanwhile.");
+        }
+
+        /// <summary>Runs a scan or optimization in the background. Changes are blocked until it finishes.</summary>
+        async void RunMaintenance(PendingOp op, string title, string status)
+        {
+            _maintenance++;
+            SetBusy(false, status);
+            RunResult res;
+            try { res = await Elevation.RunAsync(new[] { op }, _svc, null); }
+            finally { _maintenance--; }
+            SetBusy(false);
+            if (res.Cancelled) { SetStatus("Administrator permission was declined. Nothing was done."); return; }
+            if (res.Error != null)
+            {
+                SetStatus($"{title} failed.");
+                Dialogs.Info(this, title, res.Error, danger: true);
+                return;
+            }
+            string msg = res.Messages.Count > 0 ? string.Join("\n\n", res.Messages) : $"{op.Description}: done.";
+            SetStatus(msg.Replace("\n", " "));
+            Dialogs.Info(this, title, msg);
+            _autoRefresh.Stop();
+            _autoRefresh.Start();   // pick up any health change quietly
+        }
+
+        void Update_Click(object sender, RoutedEventArgs e)
+        {
+            try { Process.Start(_update?.Url ?? UpdateChecker.ReleasesUrl); } catch { }
         }
 
         void Details_Click(object sender, RoutedEventArgs e)

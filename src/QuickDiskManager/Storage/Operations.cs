@@ -13,6 +13,9 @@ namespace QuickDiskManager.Storage
         // later operations that target it are redirected here.
         readonly Dictionary<string, long> _moved = new Dictionary<string, long>();
 
+        /// <summary>Results to show the user (error scan findings, optimize summaries...).</summary>
+        public List<string> Messages { get; } = new List<string>();
+
         public long Resolve(int disk, long offset) =>
             _moved.TryGetValue(disk + ":" + offset, out var actual) ? actual : offset;
 
@@ -96,6 +99,9 @@ namespace QuickDiskManager.Storage
                 case "I": return new InitializeOp(d, f[4]);
                 case "O": return new OnlineOp(d, f[4] == "1");
                 case "X": return new CleanOp(d, OpCodec.Dec(f[3]));
+                case "V": return new ConvertOp(d, OpCodec.Dec(f[3]), f[4]);
+                case "K": return new CheckOp(d, OpCodec.L(f[2]), OpCodec.Dec(f[3]));
+                case "Z": return new OptimizeOp(d, OpCodec.L(f[2]), OpCodec.Dec(f[3]));
                 default: throw new FormatException("Unknown operation: " + f[0]);
             }
         }
@@ -324,6 +330,60 @@ namespace QuickDiskManager.Storage
 
         public override void Execute(StorageService svc, ExecContext ctx) => svc.Clean(DiskNumber);
         public override string Encode() => Head("X");
+    }
+
+    /// <summary>Switches an empty disk between MBR and GPT.</summary>
+    public sealed class ConvertOp : PendingOp
+    {
+        public string Style { get; }
+        public ConvertOp(int disk, string target, string style) : base(disk, 0, target) { Style = style; }
+
+        public override string Description => $"Convert {Target} to {Style}";
+
+        public override void Apply(DiskInfo disk)
+        {
+            if (disk.IsBoot || disk.IsSystem) throw new InvalidOperationException("The Windows disk can't be converted.");
+            if (disk.Style == "RAW") throw new InvalidOperationException("Initialize the disk instead - it has no partition style yet.");
+            if (disk.Style == Style) throw new InvalidOperationException($"The disk is already {Style}.");
+            if (disk.Segments.Any(s => !s.IsFree && s.Kind != SegmentKind.Reserved))
+                throw new InvalidOperationException("Only empty disks can be converted. Delete the partitions first.");
+            if (Style == "MBR" && disk.Size > 2L * Fmt.TB)
+                throw new InvalidOperationException("MBR can only use the first 2 TB of a disk. Keep this disk as GPT.");
+            disk.Style = Style;
+            disk.Segments.Clear();
+            if (Style == "GPT" && disk.Size >= 16 * Fmt.GB)
+            {
+                disk.Segments.Add(new Segment
+                {
+                    Kind = SegmentKind.Reserved, DiskNumber = disk.Number, Offset = Fmt.MB, Size = 16 * Fmt.MB,
+                    TypeName = "MSR (Reserved)", IsHidden = true, IsPendingNew = true, PendingNote = "new",
+                });
+            }
+            disk.Normalize();
+        }
+
+        public override void Execute(StorageService svc, ExecContext ctx) => svc.ConvertStyle(DiskNumber, Style);
+        public override string Encode() => $"{Head("V")}|{Style}";
+    }
+
+    /// <summary>Read-only error scan. Not queued: runs straight away.</summary>
+    public sealed class CheckOp : PendingOp
+    {
+        public CheckOp(int disk, long offset, string target) : base(disk, offset, target) { }
+        public override string Description => $"Check {Target} for errors";
+        public override void Apply(DiskInfo disk) { }
+        public override void Execute(StorageService svc, ExecContext ctx) => ctx.Messages.Add(svc.CheckVolume(DiskNumber, Real(ctx)));
+        public override string Encode() => Head("K");
+    }
+
+    /// <summary>TRIM or defragment. Not queued: runs straight away.</summary>
+    public sealed class OptimizeOp : PendingOp
+    {
+        public OptimizeOp(int disk, long offset, string target) : base(disk, offset, target) { }
+        public override string Description => $"Optimize {Target}";
+        public override void Apply(DiskInfo disk) { }
+        public override void Execute(StorageService svc, ExecContext ctx) => ctx.Messages.Add(svc.OptimizeVolume(DiskNumber, Real(ctx)));
+        public override string Encode() => Head("Z");
     }
 
     /// <summary>Online/offline. Not queued: it runs straight away, but through the same elevated path.</summary>

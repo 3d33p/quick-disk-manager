@@ -17,6 +17,8 @@ namespace QuickDiskManager.UI
         public string Error;
         /// <summary>The administrator prompt was declined; nothing ran.</summary>
         public bool Cancelled;
+        /// <summary>Results reported by the operations (scan findings etc.).</summary>
+        public List<string> Messages = new List<string>();
     }
 
     /// <summary>
@@ -54,6 +56,7 @@ namespace QuickDiskManager.UI
                 catch (Exception ex) { r.Error = ex.Message; break; }
                 r.Done++;
             }
+            r.Messages.AddRange(ctx.Messages);
             return r;
         }
 
@@ -126,6 +129,10 @@ namespace QuickDiskManager.UI
         {
             var lines = ReadLines(path);
             var r = new RunResult();
+            foreach (var m in lines.Where(l => l.StartsWith("MSG ")))
+            {
+                try { r.Messages.Add(OpCodec.Dec(m.Substring(4))); } catch { }
+            }
             var fail = lines.LastOrDefault(l => l.StartsWith("FAIL "));
             var done = lines.LastOrDefault(l => l.StartsWith("DONE "));
             if (fail != null)
@@ -169,6 +176,7 @@ namespace QuickDiskManager.UI
                     return 2;
                 }
                 var r = Execute(ops, new StorageService(), n => w.WriteLine("STEP " + n));
+                foreach (var m in r.Messages) w.WriteLine("MSG " + OpCodec.Enc(m));
                 w.WriteLine(r.Error == null ? "DONE " + r.Done : $"FAIL {r.Done} {OpCodec.Enc(r.Error)}");
                 return r.Error == null ? 0 : 1;
             }

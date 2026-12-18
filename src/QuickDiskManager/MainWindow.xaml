@@ -22,6 +22,11 @@
 
     <!-- Header -->
     <DockPanel Grid.Row="0" Grid.ColumnSpan="2" Margin="0,0,0,10">
+      <TextBlock x:Name="UpdateLink" DockPanel.Dock="Right" Margin="0,0,16,0" VerticalAlignment="Center" Visibility="Collapsed">
+        <Hyperlink x:Name="UpdateHyperlink" Click="Update_Click" Foreground="{DynamicResource Accent}" TextDecorations="None">
+          <Run x:Name="UpdateText" Text="Update available"/>
+        </Hyperlink>
+      </TextBlock>
       <Button x:Name="BtnRefresh" DockPanel.Dock="Right" Margin="0" Click="Refresh_Click"
               ToolTip="Re-read disks (F5). Pending changes are kept.">
         <TextBlock Text="&#x21BB;  Refresh"/>
@@ -86,11 +91,19 @@
       <Button x:Name="BtnLabel" Content="Rename" Click="Label_Click" ToolTip="Rename (F2)"/>
       <Button x:Name="BtnResize" Content="Shrink / Extend" Click="Resize_Click" ToolTipService.ShowOnDisabled="True"/>
       <Button x:Name="BtnFormat" Content="Format" Click="Format_Click"/>
+      <Button x:Name="BtnCheck" Content="Check" Click="Check_Click" ToolTipService.ShowOnDisabled="True"
+              ToolTip="Scan the volume for file-system errors without changing anything (like chkdsk /scan)"/>
+      <Button x:Name="BtnOptimize" Content="Optimize" Click="Optimize_Click" ToolTipService.ShowOnDisabled="True"
+              ToolTip="TRIM for SSDs, defragment for hard disks"/>
       <Button x:Name="BtnNew" Content="New partition" Click="New_Click" ToolTip="New partition (Ctrl+N)"/>
       <Button x:Name="BtnDelete" Content="Delete partition" Style="{StaticResource DangerButton}" Click="Delete_Click" ToolTip="Delete partition (Del)"/>
       <Button x:Name="BtnClean" Content="Clean disk" Style="{StaticResource DangerButton}" Click="Clean_Click"
               ToolTip="Remove every partition on this disk"/>
       <Button x:Name="BtnInit" Content="Initialize disk" Click="Init_Click"/>
+      <Button x:Name="BtnConvert" Content="Convert to MBR" Click="Convert_Click" ToolTipService.ShowOnDisabled="True"
+              ToolTip="Switch an empty disk between GPT and MBR"/>
+      <Button x:Name="BtnEject" Content="Eject" Click="Eject_Click"
+              ToolTip="Safely remove this USB drive or card"/>
       <Button x:Name="BtnOnline" Content="Take offline" Click="Online_Click"
               ToolTip="Takes effect immediately (not queued)."/>
     </WrapPanel>

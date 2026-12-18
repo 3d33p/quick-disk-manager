@@ -24,9 +24,13 @@ so it opens in a couple of seconds.
   initialize new disks (GPT or MBR), take disks offline or online
 - **Clean disk**: remove every partition in one step (also clears dynamic disks and leftovers from other
   operating systems), then optionally initialize it again as GPT or MBR
+- **Convert MBR ↔ GPT** on empty disks, and **Eject** for USB drives and memory cards
+- **Check & optimize**: a read-only error scan (like `chkdsk /scan`), and TRIM for SSDs or defragmentation for
+  hard disks, running in the background
 - **Details & health**: model, serial number, firmware, sector size and disk ID, plus the drive's own health
   counters (temperature, wear, power-on hours, read/write errors)
-- **Stays up to date**: the list refreshes by itself when you plug in, remove or mount a drive
+- **Stays up to date**: the list refreshes by itself when you plug in, remove or mount a drive, and a small link
+  in the header tells you when a newer version is released
 - **Light and dark mode** that follow your Windows setting, title bar included
 - **Safety rails**: boot and EFI partitions can't be formatted or deleted, destructive changes are shown in red
   and confirmed before they run, dynamic disks and storage-pool disks are read-only, and partitions Windows
@@ -74,6 +78,11 @@ Keyboard shortcuts:
 | Ctrl+S or Ctrl+Enter | Apply changes |
 | F5 | Refresh |
 - Formatting and deleting erase data. Keep backups.
+
+## Privacy
+
+The only network request is one call to the GitHub API at startup to check for a newer release
+(`api.github.com/repos/3d33p/quick-disk-manager/releases/latest`). Nothing about your disks is sent anywhere.
 
 ## Building
 

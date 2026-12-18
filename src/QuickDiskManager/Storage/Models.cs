@@ -105,6 +105,8 @@ namespace QuickDiskManager.Storage
         public bool HasPending { get; set; }
 
         public bool IsLocked => LockReason != null || IsOffline || IsReadOnly;
+        /// <summary>USB drives and memory cards, which can be ejected.</summary>
+        public bool IsRemovable => Bus == "USB" || Bus == "SD" || Bus == "MMC";
         public string SizeText => Fmt.Size(Size);
         public string FreeText
         {
