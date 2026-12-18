@@ -18,6 +18,8 @@ namespace QuickDiskManager.UI
         public IList<string> Items;
         public object Default;
         public string Hint;
+        /// <summary>Size fields only: called as the value changes; returns a live explanation and whether the value is valid.</summary>
+        public Func<long?, (string Text, bool Ok)> Live;
     }
 
     /// <summary>Small themed dialogs built in code, so they follow light/dark mode.</summary>
@@ -74,6 +76,7 @@ namespace QuickDiskManager.UI
                 }
 
                 FrameworkElement ctrl;
+                TextBlock liveBlock = null;
                 switch (f.Kind)
                 {
                     case FieldKind.Combo:
@@ -105,6 +108,21 @@ namespace QuickDiskManager.UI
                         getters[f.Name] = () => ParseSize(box.Text, unit.SelectedItem as string);
                         ctrl = dock;
                         firstInput = firstInput ?? box;
+                        if (f.Live != null)
+                        {
+                            var live = new TextBlock { TextWrapping = TextWrapping.Wrap, MaxWidth = 440, Margin = new Thickness(0, 0, 0, 14), FontWeight = FontWeights.SemiBold };
+                            var calc = f.Live;
+                            Action refresh = () =>
+                            {
+                                var res = calc(ParseSize(box.Text, unit.SelectedItem as string));
+                                live.Text = res.Text;
+                                live.SetResourceReference(TextBlock.ForegroundProperty, res.Ok ? "Text" : "Danger");
+                            };
+                            box.TextChanged += (s, e) => refresh();
+                            unit.SelectionChanged += (s, e) => refresh();
+                            refresh();
+                            liveBlock = live;
+                        }
                         break;
                     }
                     default:
@@ -123,6 +141,12 @@ namespace QuickDiskManager.UI
                     var h = new TextBlock { Text = f.Hint, FontSize = 11.5, Margin = new Thickness(0, 0, 0, 14), TextWrapping = TextWrapping.Wrap, MaxWidth = 440 };
                     h.SetResourceReference(TextBlock.ForegroundProperty, "SubText");
                     panel.Children.Add(h);
+                }
+                if (liveBlock != null)
+                {
+                    if (string.IsNullOrEmpty(f.Hint)) ctrl.Margin = new Thickness(0, 0, 0, 6);
+                    else ((FrameworkElement)panel.Children[panel.Children.Count - 1]).Margin = new Thickness(0, 0, 0, 6);
+                    panel.Children.Add(liveBlock);
                 }
             }
 

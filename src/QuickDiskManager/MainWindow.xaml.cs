@@ -36,6 +36,11 @@ namespace QuickDiskManager
         {
             InitializeComponent();
             ThemeManager.Attach(this);
+
+            // Open larger by default, but never bigger than the screen it starts on.
+            var area = SystemParameters.WorkArea;
+            Width = Math.Min(Width, area.Width * 0.95);
+            Height = Math.Min(Height, area.Height * 0.95);
             ThemeManager.Changed += DrawMap;
 
             var v = Assembly.GetExecutingAssembly().GetName().Version;
@@ -449,10 +454,31 @@ namespace QuickDiskManager
                 note += "\n\nThere's no unallocated space right after it, so it can only shrink. (Deleting the next partition would free space.)";
             }
 
+            long freeAfter = next != null && next.IsFree ? next.Size : 0;
+            long minSize = min;
+            Func<long, long> snap = v => Math.Abs(max - v) < DiskInfo.MinGap ? max : v / Fmt.MB * Fmt.MB;
+            Func<long?, (string, bool)> live = v =>
+            {
+                if (v == null) return ("Enter a size, for example 250 GB.", false);
+                long s = snap(v.Value);
+                if (s < minSize) return ($"Too small. The minimum is {Fmt.Size(minSize)}.", false);
+                if (s > max) return ($"Too large. The maximum is {Fmt.Size(max)}.", false);
+                long delta = s - p.Size;
+                if (Math.Abs(delta) < Fmt.MB) return ("Same as the current size.", true);
+                string vol = p.FreeBytes.HasValue
+                    ? $"\nFree space on the volume afterwards: about {Fmt.Size(Math.Max(0, p.FreeBytes.Value + delta))}."
+                    : "";
+                if (delta < 0)
+                    return ($"Shrinks by {Fmt.Size(-delta)}, leaving {Fmt.Size(freeAfter - delta)} unallocated after it.{vol}", true);
+                long left = freeAfter - delta;
+                return ($"Extends by {Fmt.Size(delta)}, " +
+                        (left < DiskInfo.MinGap ? "using all of the unallocated space after it." : $"leaving {Fmt.Size(left)} unallocated after it.") + vol, true);
+            };
+
             var r = Dialogs.Form(this, "Shrink / Extend", note, new[]
             {
                 new Field { Name = "Size", Label = "New size", Kind = FieldKind.Size, Default = Dialogs.GbText(p.Size),
-                            Hint = $"Smallest: {Dialogs.GbText(min)} GB   Largest: {Dialogs.GbText(max)} GB" },
+                            Hint = $"Smallest: {Dialogs.GbText(min)} GB   Largest: {Dialogs.GbText(max)} GB", Live = live },
             }, "Queue");
             if (r == null) return;
             var size = r["Size"] as long?;
@@ -476,9 +502,23 @@ namespace QuickDiskManager
             letters.AddRange(FreeLetters());
             var fsList = FileSystems.Concat(new[] { NoFormat }).ToList();
 
+            Func<long?, (string, bool)> live = v =>
+            {
+                if (v == null) return ("Enter a size, for example 250 GB.", false);
+                long start = (p.Offset + Fmt.MB - 1) / Fmt.MB * Fmt.MB;
+                long room = p.End - start;
+                if (v.Value > room + DiskInfo.MinGap) return ($"Too large. The most you can use here is {Fmt.Size(room)}.", false);
+                long length = (room - v.Value < DiskInfo.MinGap ? room : v.Value) / Fmt.MB * Fmt.MB;
+                if (length < 8 * Fmt.MB) return ("Too small. The minimum is 8 MB.", false);
+                long rest = p.End - start - length;
+                return (rest < DiskInfo.MinGap
+                    ? $"Uses all {Fmt.Size(length)} of the unallocated space."
+                    : $"Creates a {Fmt.Size(length)} partition, leaving {Fmt.Size(rest)} unallocated.", true);
+            };
+
             var r = Dialogs.Form(this, "New partition", $"Unallocated space: {p.SizeText} on disk {p.DiskNumber}.", new[]
             {
-                new Field { Name = "Size", Label = "Size", Kind = FieldKind.Size, Default = Dialogs.GbText(p.Size), Hint = "Leave as is to use all of the space." },
+                new Field { Name = "Size", Label = "Size", Kind = FieldKind.Size, Default = Dialogs.GbText(p.Size), Hint = "Leave as is to use all of the space.", Live = live },
                 new Field { Name = "Letter", Label = "Drive letter", Kind = FieldKind.Combo, Items = letters, Default = letters.Count > 1 ? letters[1] : NoLetter },
                 new Field { Name = "FS", Label = "File system", Kind = FieldKind.Combo, Items = fsList, Default = "NTFS" },
                 new Field { Name = "Label", Label = "Label", Default = "New Volume" },
@@ -489,6 +529,11 @@ namespace QuickDiskManager
 
             long offset = (p.Offset + Fmt.MB - 1) / Fmt.MB * Fmt.MB;       // align to 1 MB
             long avail = p.End - offset;
+            if (size.Value > avail + DiskInfo.MinGap)
+            {
+                Dialogs.Info(this, "New partition", $"That's more than the {Fmt.Size(avail)} available here.");
+                return;
+            }
             long want = avail - size.Value < DiskInfo.MinGap ? avail : size.Value;
             long len = Math.Min(want, avail) / Fmt.MB * Fmt.MB;
             if (len < 8 * Fmt.MB) { Dialogs.Info(this, "New partition", "That size is too small."); return; }
