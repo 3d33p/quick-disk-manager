@@ -78,7 +78,7 @@
       <Button x:Name="BtnLetter" Content="Change letter" Click="Letter_Click"/>
       <Button x:Name="BtnNoLetter" Content="Remove letter" Click="NoLetter_Click"/>
       <Button x:Name="BtnLabel" Content="Rename" Click="Label_Click"/>
-      <Button x:Name="BtnResize" Content="Shrink / Extend" Click="Resize_Click"/>
+      <Button x:Name="BtnResize" Content="Shrink / Extend" Click="Resize_Click" ToolTipService.ShowOnDisabled="True"/>
       <Button x:Name="BtnFormat" Content="Format" Click="Format_Click"/>
       <Button x:Name="BtnNew" Content="New partition" Click="New_Click"/>
       <Button x:Name="BtnDelete" Content="Delete partition" Style="{StaticResource DangerButton}" Click="Delete_Click"/>

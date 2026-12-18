@@ -70,7 +70,7 @@ namespace QuickDiskManager
 
         // ------------------------------------------------------------------ loading
 
-        async Task ReloadAsync(string message)
+        async Task ReloadAsync(string message, string doneMessage = null)
         {
             SetBusy(true, message);
             var sw = Stopwatch.StartNew();
@@ -91,7 +91,7 @@ namespace QuickDiskManager
                 }
                 return;
             }
-            SetBusy(false, $"{_real.Count} disks read in {sw.Elapsed.TotalSeconds:0.0} s");
+            SetBusy(false, doneMessage ?? $"{_real.Count} disks read in {sw.Elapsed.TotalSeconds:0.0} s");
             RebuildPreview();
         }
 
@@ -291,7 +291,10 @@ namespace QuickDiskManager
             BtnLetter.IsEnabled = data;
             BtnNoLetter.IsEnabled = data && p.Letter.HasValue && !p.IsProtected;
             BtnLabel.IsEnabled = data && p.HasFileSystem;
-            BtnResize.IsEnabled = data && !p.IsPendingNew;
+            BtnResize.IsEnabled = data && !p.IsPendingNew && CanResize(p);
+            BtnResize.ToolTip = data && !CanResize(p)
+                ? $"Windows can only shrink or extend NTFS volumes (ReFS can only be extended). This one is {(p.HasFileSystem ? p.FileSystem : "not formatted")}."
+                : null;
             BtnFormat.IsEnabled = data && !p.IsProtected;
             BtnNew.IsEnabled = editable && p != null && p.IsFree && d.Style != "RAW";
             BtnDelete.IsEnabled = part && !p.IsProtected;
@@ -429,12 +432,22 @@ namespace QuickDiskManager
             var next = disk.Segments.SkipWhile(s => !ReferenceEquals(s, p)).Skip(1).FirstOrDefault();
             long max = p.Size + (next != null && next.IsFree ? next.Size : 0);
             min = Math.Min(min, p.Size);
+            if (IsRefs(p)) { min = p.Size; minIsEstimate = false; }   // ReFS can grow but not shrink
 
             string note = $"Partition: {Describe(p)}\n\nIt can be resized between {Fmt.Size(min)} and {Fmt.Size(max)}.";
             if (minIsEstimate)
                 note += "\n\nThe smallest size is an estimate from the used space. Windows checks the exact limit when you apply.";
+            if (IsRefs(p))
+                note += "\n\nReFS volumes can only be extended, not shrunk.";
             if (max - p.Size < DiskInfo.MinGap)
+            {
+                if (IsRefs(p))
+                {
+                    Dialogs.Info(this, "Shrink / Extend", $"{Describe(p)} is ReFS, which can only be extended, and there's no unallocated space right after it.");
+                    return;
+                }
                 note += "\n\nThere's no unallocated space right after it, so it can only shrink. (Deleting the next partition would free space.)";
+            }
 
             var r = Dialogs.Form(this, "Shrink / Extend", note, new[]
             {
@@ -550,8 +563,18 @@ namespace QuickDiskManager
                 SetBusy(false, "");
                 Dialogs.Info(this, "Error", result.Error, danger: true);
             }
-            await ReloadAsync(goOnline ? "Disk is online. Refreshing..." : "Disk is offline. Refreshing...");
+            if (result.Error == null && goOnline)
+            {
+                SetStatus("Disk is online. Waiting for Windows to mount its volumes...");
+                await Task.Delay(2500);
+            }
+            string done = result.Error != null ? null : goOnline ? $"Disk {d.Number} is online." : $"Disk {d.Number} is offline.";
+            await ReloadAsync("Refreshing...", done);
         }
+
+        static bool IsNtfs(Segment p) => string.Equals(p.FileSystem, "NTFS", StringComparison.OrdinalIgnoreCase);
+        static bool IsRefs(Segment p) => string.Equals(p.FileSystem, "ReFS", StringComparison.OrdinalIgnoreCase);
+        static bool CanResize(Segment p) => IsNtfs(p) || IsRefs(p);
 
         static bool IsAccessDenied(Exception ex) =>
             ex is UnauthorizedAccessException ||
@@ -614,17 +637,18 @@ namespace QuickDiskManager
 
             if (error != null)
             {
+                await ReloadAsync("Refreshing...", $"{done} of {ops.Count} changes applied - one failed.");
                 string failed = done < ops.Count ? ops[done].Description : "(unknown)";
                 string msg = $"{done} of {ops.Count} changes were applied.\n\nThis one failed:\n{failed}\n\n{error}";
                 if (done < ops.Count && ops[done] is CreateOp)
                     msg += "\n\nThe partition itself may have been created. Check the list after the refresh - you can format it, give it a letter or delete it from there.";
                 if (done + 1 < ops.Count) msg += "\n\nThe changes after it were not applied and have been removed from the queue.";
                 Dialogs.Info(this, "Apply changes", msg, danger: true);
-                await ReloadAsync("Refreshing...");
             }
             else
             {
-                await ReloadAsync($"All {ops.Count} changes applied in {sw.Elapsed.TotalSeconds:0.0} s. Refreshing...");
+                double secs = sw.Elapsed.TotalSeconds;
+                await ReloadAsync("Refreshing...", $"All {ops.Count} change{(ops.Count == 1 ? "" : "s")} applied in {secs:0.0} s.");
             }
         }
 
